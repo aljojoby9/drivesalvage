@@ -57,6 +57,44 @@ def seven_zip() -> bytes | None:
         return out.read_bytes()
 
 
+def ffmpeg_clip(cache: Path, name: str, args: list[str]) -> bytes:
+    """A short deterministic clip in the container/codec given by `args`."""
+    dst = cache / name
+    if not dst.exists():
+        cmd = ["ffmpeg", "-v", "error", "-y",
+               "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=10:duration=1",
+               "-f", "lavfi", "-i", "sine=frequency=330:duration=1",
+               "-map_metadata", "-1", "-fflags", "+bitexact", "-threads", "1", *args, str(dst)]
+        subprocess.run(cmd, check=True, capture_output=True)
+    return dst.read_bytes()
+
+
+def pillow_image(seed: str, fmt: str, **save_args) -> bytes:
+    from PIL import Image
+    r = random.Random(seed)
+    img = Image.new("RGB", (120, 80))
+    img.putdata([(r.randrange(256), r.randrange(256), r.randrange(256)) for _ in range(120 * 80)])
+    out = io.BytesIO()
+    img.save(out, fmt, **save_args)
+    return out.getvalue()
+
+
+def media_samples(cache: Path) -> list[tuple[str, bytes]]:
+    """Formats commonly found on phones, cameras and USB sticks, made by real encoders."""
+    video = ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac"]
+    return [
+        ("mov", ffmpeg_clip(cache, "clip.mov", [*video, "-f", "mov"])),
+        ("m4a", ffmpeg_clip(cache, "clip.m4a", ["-vn", "-c:a", "aac", "-f", "ipod"])),
+        ("avi", ffmpeg_clip(cache, "clip.avi", ["-c:v", "mjpeg", "-c:a", "pcm_s16le", "-f", "avi"])),
+        ("mp3", ffmpeg_clip(cache, "clip.mp3", ["-vn", "-c:a", "libmp3lame", "-b:a", "64k", "-f", "mp3"])),
+        ("mkv", ffmpeg_clip(cache, "clip.mkv", [*video, "-f", "matroska"])),
+        ("webm", ffmpeg_clip(cache, "clip.webm",
+                             ["-c:v", "libvpx", "-b:v", "200k", "-c:a", "libvorbis", "-f", "webm"])),
+        ("tif", pillow_image("carve-tiff", "TIFF")),
+        ("webp", pillow_image("carve-webp", "WEBP", quality=80)),
+    ]
+
+
 def samples(cache: Path) -> list[tuple[str, bytes]]:
     items = [
         ("jpg", make_image("carve-a", 320, 200, "JPEG")),
@@ -77,6 +115,7 @@ def samples(cache: Path) -> list[tuple[str, bytes]]:
     sz = seven_zip()
     if sz:
         items.append(("7z", sz))
+    items.extend(media_samples(cache))
     return items
 
 
