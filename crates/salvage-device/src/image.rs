@@ -767,6 +767,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = seen.clone();
+        let started = Instant::now();
         create_image(
             &src,
             &dir.path().join("p.img"),
@@ -775,8 +776,15 @@ mod tests {
             &CancelToken::new(),
         )
         .unwrap();
+        // The throttle is time-based, so the bound scales with how long a slow machine took.
+        // The slack covers the forced events at start, phase changes and the end.
+        let allowed = (started.elapsed().as_millis() / PROGRESS_INTERVAL.as_millis()) as usize + 10;
         let seen = seen.lock().unwrap();
-        assert!(seen.len() < 200, "too many progress events: {}", seen.len());
+        assert!(
+            seen.len() <= allowed,
+            "too many progress events: {} (allowed {allowed})",
+            seen.len()
+        );
         let last = seen.last().unwrap();
         assert_eq!((last.rescued, last.bad, last.pending), (4 << 20, 0, 0));
         assert!(seen
