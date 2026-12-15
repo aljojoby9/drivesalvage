@@ -174,6 +174,8 @@ pub enum CarvedKind {
     Sqlite,
     /// Legacy MS Office compound file: doc, xls, ppt, msg.
     OleCompound,
+    /// EBML container: mkv, webm.
+    Matroska,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

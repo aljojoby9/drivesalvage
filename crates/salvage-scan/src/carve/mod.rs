@@ -1,6 +1,7 @@
 //! Signature-based file carving.
 
 mod bmp;
+mod ebml;
 mod gif;
 mod isomedia;
 mod jpeg;
@@ -41,7 +42,7 @@ pub(crate) struct Memo {
     zip_no_end_until: u64,
 }
 
-const KINDS: [CarvedKind; 14] = [
+const KINDS: [CarvedKind; 15] = [
     CarvedKind::Jpeg,
     CarvedKind::Png,
     CarvedKind::Gif,
@@ -56,6 +57,7 @@ const KINDS: [CarvedKind; 14] = [
     CarvedKind::Rar,
     CarvedKind::Sqlite,
     CarvedKind::OleCompound,
+    CarvedKind::Matroska,
 ];
 
 /// The first byte of each format's signature, used to avoid running checks on every
@@ -76,6 +78,7 @@ fn first_bytes(kind: CarvedKind) -> &'static [u8] {
         CarvedKind::Rar => b"R",
         CarvedKind::Sqlite => b"S",
         CarvedKind::OleCompound => &[0xD0],
+        CarvedKind::Matroska => &[0x1A],
     }
 }
 
@@ -102,6 +105,7 @@ fn quick_match(kind: CarvedKind, w: &[u8]) -> bool {
         CarvedKind::Rar => w.starts_with(b"Rar!\x1A\x07"),
         CarvedKind::Sqlite => w.starts_with(b"SQLite format 3\0"),
         CarvedKind::OleCompound => w.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]),
+        CarvedKind::Matroska => w.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]),
     }
 }
 
@@ -127,6 +131,7 @@ fn validate(
         CarvedKind::Rar => rar::validate(r, off, limit),
         CarvedKind::Sqlite => sqlite::validate(r, off, limit),
         CarvedKind::OleCompound => ole::validate(r, off, limit),
+        CarvedKind::Matroska => ebml::validate(r, off, limit),
     }
 }
 
