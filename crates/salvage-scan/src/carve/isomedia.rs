@@ -13,6 +13,7 @@ const KNOWN: [&[u8; 4]; 19] = [
 fn extension(brand: &[u8; 4]) -> &'static str {
     match brand {
         b"qt  " => "mov",
+        b"crx " => "cr3",
         b"M4A " => "m4a",
         b"M4V " | b"M4VH" | b"M4VP" => "m4v",
         b"heic" | b"heix" | b"hevc" | b"heim" | b"heis" | b"mif1" | b"msf1" => "heic",

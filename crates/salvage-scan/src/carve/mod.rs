@@ -86,7 +86,9 @@ fn quick_match(kind: CarvedKind, w: &[u8]) -> bool {
         CarvedKind::Png => w.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
         CarvedKind::Gif => w.starts_with(b"GIF87a") || w.starts_with(b"GIF89a"),
         CarvedKind::Bmp => w.len() >= 14 && w.starts_with(b"BM") && w[6..10] == [0, 0, 0, 0],
-        CarvedKind::Tiff => w.starts_with(b"II*\0") || w.starts_with(b"MM\0*"),
+        CarvedKind::Tiff => [b"II*\0", b"MM\0*", b"IIRO", b"IIRS", b"MMOR", b"MMSR"]
+            .iter()
+            .any(|m| w.starts_with(*m)),
         CarvedKind::Pdf => w.starts_with(b"%PDF-"),
         CarvedKind::Zip => w.starts_with(b"PK\x03\x04"),
         CarvedKind::IsoMedia => w.len() >= 12 && w[0..2] == [0, 0] && &w[4..8] == b"ftyp",
