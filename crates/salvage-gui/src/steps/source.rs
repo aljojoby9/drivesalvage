@@ -11,6 +11,11 @@ use eframe::egui::{
     self, vec2, Align, Align2, CornerRadius, FontId, Layout, Rect, RichText, Sense, Stroke, Ui,
 };
 use salvage_core::DeviceInfo;
+use std::time::{Duration, Instant};
+
+/// How often the drive list is re-read while the Source step is open, so a drive
+/// plugged in after launch shows up without pressing Refresh.
+const WATCH_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 enum DeviceList {
@@ -27,6 +32,55 @@ pub struct State {
     selected: Option<String>,
     raw_access: bool,
     picker: Option<Picker>,
+    /// Background re-read of the drive list; never replaces the table with a spinner.
+    watch: Option<Task<(), Vec<DeviceInfo>>>,
+    next_watch: Option<Instant>,
+    /// Drive IDs from the previous listing; `None` until the first listing arrives.
+    known_ids: Option<Vec<String>>,
+    /// Name of the drive most recently connected while DriveSalvage was open.
+    arrived: Option<String>,
+}
+
+impl State {
+    fn apply(&mut self, mut devices: Vec<DeviceInfo>) {
+        sort_devices(&mut devices);
+        if let Some(known) = &self.known_ids {
+            if let Some(new_drive) = devices
+                .iter()
+                .find(|d| !d.is_system && !known.contains(&d.id))
+            {
+                if self.selected.is_none() {
+                    self.selected = Some(new_drive.id.clone());
+                }
+                self.arrived = Some(display_name(new_drive).to_owned());
+            }
+        }
+        if let Some(id) = &self.selected {
+            if !devices.iter().any(|d| &d.id == id) {
+                self.selected = None;
+            }
+        }
+        if let Some(name) = &self.arrived {
+            if !devices.iter().any(|d| display_name(d) == name) {
+                self.arrived = None;
+            }
+        }
+        self.known_ids = Some(devices.iter().map(|d| d.id.clone()).collect());
+        self.devices = DeviceList::Loaded(devices);
+    }
+}
+
+fn display_name(device: &DeviceInfo) -> &str {
+    let model = device.model.trim();
+    if model.is_empty() {
+        "Unknown drive"
+    } else {
+        model
+    }
+}
+
+fn list_devices_task(ctx: &egui::Context, name: &str) -> Task<(), Vec<DeviceInfo>> {
+    Task::spawn(ctx, name, |_, _| salvage_core::list_devices())
 }
 
 /// Removable drives first, the system disk last.
@@ -38,35 +92,59 @@ fn sort_devices(devices: &mut [DeviceInfo]) {
 
 pub fn refresh(app: &mut App) {
     app.source_ui.raw_access = salvage_core::has_raw_access();
-    app.source_ui.devices = DeviceList::Loading(Task::spawn(&app.ctx, "list-devices", |_, _| {
-        salvage_core::list_devices()
-    }));
+    app.source_ui.watch = None;
+    app.source_ui.devices = DeviceList::Loading(list_devices_task(&app.ctx, "list-devices"));
+}
+
+/// Re-reads the drive list in the background while the Source step is showing.
+fn watch_for_drives(app: &mut App) {
+    let state = &mut app.source_ui;
+    if let Some(task) = &mut state.watch {
+        if let Some(result) = task.poll(|_| {}) {
+            state.watch = None;
+            match result {
+                Ok(devices) => state.apply(devices),
+                Err(e) => log::warn!("background drive listing failed: {e:?}"),
+            }
+        }
+    }
+    if app.step != Step::Source || !matches!(state.devices, DeviceList::Loaded(_)) {
+        state.next_watch = None;
+        return;
+    }
+    let now = Instant::now();
+    let due = *state.next_watch.get_or_insert(now + WATCH_INTERVAL);
+    if state.watch.is_none() && now >= due {
+        state.watch = Some(list_devices_task(&app.ctx, "watch-devices"));
+        state.next_watch = Some(now + WATCH_INTERVAL);
+    }
+    app.ctx.request_repaint_after(
+        due.saturating_duration_since(now)
+            .max(Duration::from_millis(200)),
+    );
 }
 
 pub fn poll(app: &mut App) {
-    if let DeviceList::Loading(task) = &mut app.source_ui.devices {
+    let state = &mut app.source_ui;
+    if let DeviceList::Loading(task) = &mut state.devices {
         if let Some(result) = task.poll(|_| {}) {
-            app.source_ui.devices = match result {
-                Ok(mut devices) => {
-                    sort_devices(&mut devices);
-                    if let Some(id) = &app.source_ui.selected {
-                        if !devices.iter().any(|d| &d.id == id) {
-                            app.source_ui.selected = None;
-                        }
-                    }
-                    DeviceList::Loaded(devices)
-                }
+            match result {
+                Ok(devices) => state.apply(devices),
                 Err(crate::tasks::JobError::Failed(e)) => {
-                    DeviceList::Failed(UserError::from_salvage("Looking for drives", &e))
+                    state.devices =
+                        DeviceList::Failed(UserError::from_salvage("Looking for drives", &e));
                 }
-                Err(crate::tasks::JobError::Panicked(text)) => DeviceList::Failed(UserError::new(
-                    "Looking for drives did not work",
-                    "DriveSalvage could not list the drives on this computer.",
-                    text,
-                )),
-            };
+                Err(crate::tasks::JobError::Panicked(text)) => {
+                    state.devices = DeviceList::Failed(UserError::new(
+                        "Looking for drives did not work",
+                        "DriveSalvage could not list the drives on this computer.",
+                        text,
+                    ));
+                }
+            }
         }
     }
+    watch_for_drives(app);
     if let Some(picker) = &app.source_ui.picker {
         if let Some(choice) = picker.poll() {
             app.source_ui.picker = None;
@@ -124,6 +202,10 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
         });
     });
     ui.add_space(4.0);
+    if let Some(name) = &app.source_ui.arrived {
+        callout::info(ui, &format!("New drive connected: {name}"));
+        ui.add_space(8.0);
+    }
 
     let mut choose: Option<DeviceInfo> = None;
     match &app.source_ui.devices {
@@ -140,7 +222,7 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
             widgets::card(ui, |ui| {
                 widgets::wrapped(
                     ui,
-                    "No drives were found. Connect the drive, then press Refresh.",
+                    "No drives were found. Connect the drive; it will appear here automatically.",
                 );
             });
         }
@@ -240,11 +322,7 @@ fn device_table(ui: &mut Ui, devices: &[DeviceInfo], selected: &mut Option<Strin
                 Rect::from_min_size(rect.min + vec2(pad, 8.0), vec2(name_w - 10.0, 24.0));
             let sub_rect =
                 Rect::from_min_size(rect.min + vec2(pad, 34.0), vec2(name_w - 10.0, 20.0));
-            let model = if device.model.trim().is_empty() {
-                "Unknown drive"
-            } else {
-                device.model.trim()
-            };
+            let model = display_name(device);
 
             let chip_space = if device.is_system {
                 96.0
@@ -394,3 +472,75 @@ fn header_row(ui: &mut Ui, width: f32) {
 
 #[allow(dead_code)]
 fn _label(_: RichText) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drive(id: &str, model: &str, is_system: bool) -> DeviceInfo {
+        DeviceInfo {
+            path: format!("\\\\.\\PhysicalDrive{id}"),
+            id: id.to_owned(),
+            model: model.to_owned(),
+            size: 16 << 30,
+            sector_size: 512,
+            removable: !is_system,
+            bus: if is_system { "NVMe" } else { "USB" }.to_owned(),
+            is_system,
+            mount_points: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn first_listing_selects_nothing() {
+        let mut state = State::default();
+        state.apply(vec![
+            drive("0", "Internal SSD", true),
+            drive("1", "USB Stick", false),
+        ]);
+        assert_eq!(state.selected, None);
+        assert_eq!(state.arrived, None);
+    }
+
+    #[test]
+    fn newly_connected_drive_is_selected_and_announced() {
+        let mut state = State::default();
+        state.apply(vec![drive("0", "Internal SSD", true)]);
+        state.apply(vec![
+            drive("0", "Internal SSD", true),
+            drive("2", "SD Card", false),
+        ]);
+        assert_eq!(state.selected.as_deref(), Some("2"));
+        assert_eq!(state.arrived.as_deref(), Some("SD Card"));
+    }
+
+    #[test]
+    fn new_drive_does_not_override_users_choice() {
+        let mut state = State::default();
+        state.apply(vec![
+            drive("0", "Internal SSD", true),
+            drive("1", "USB Stick", false),
+        ]);
+        state.selected = Some("1".to_owned());
+        state.apply(vec![
+            drive("0", "Internal SSD", true),
+            drive("1", "USB Stick", false),
+            drive("2", "SD Card", false),
+        ]);
+        assert_eq!(state.selected.as_deref(), Some("1"));
+        assert_eq!(state.arrived.as_deref(), Some("SD Card"));
+    }
+
+    #[test]
+    fn unplugged_drive_is_deselected_and_note_cleared() {
+        let mut state = State::default();
+        state.apply(vec![drive("0", "Internal SSD", true)]);
+        state.apply(vec![
+            drive("0", "Internal SSD", true),
+            drive("2", "SD Card", false),
+        ]);
+        state.apply(vec![drive("0", "Internal SSD", true)]);
+        assert_eq!(state.selected, None);
+        assert_eq!(state.arrived, None);
+    }
+}
