@@ -19,6 +19,23 @@ your files are safe.
 | Bad sectors | Unreadable areas are skipped and retried; affected files are marked **Damaged** and the report lists exactly which |
 | Physically dead drive (not detected, clicking) | No software can help; a professional lab is needed |
 
+Files found through the filesystem come back with their original names, folders and
+bytes. Deep scan recognises files by their content and saves each one in its own format
+with the matching extension:
+
+| Kind | Formats |
+|---|---|
+| Photos | JPEG, PNG, GIF, BMP, TIFF, WebP, HEIC/HEIF, AVIF |
+| Camera RAW | CR2, CR3, NEF, ARW, DNG, ORF, PEF, SRW, DCR, 3FR, IIQ |
+| Video | MP4, MOV, M4V, 3GP, AVI, MKV, WebM |
+| Audio | MP3, WAV, M4A |
+| Documents | PDF, DOCX, XLSX, PPTX, DOC, XLS, PPT, MSG, ODT, ODS, ODP, EPUB |
+| Archives and data | ZIP, 7z, RAR, JAR, APK, SQLite |
+
+Files whose length is stored inside them (most of the above) are recovered byte-exact;
+the file list marks the rest "Size estimated". Plain-text files carry no signature and can only
+be recovered through the filesystem.
+
 No recovery tool can promise 100%: bytes on sectors that physically cannot be read are
 gone. What DriveSalvage does guarantee is that it never makes things worse, and that
 it tells you exactly which files came back complete.
