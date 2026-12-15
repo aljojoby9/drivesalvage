@@ -1,0 +1,6 @@
+target/
+*.img
+*.map
+/fixtures/out/
+/dist/
+__pycache__/

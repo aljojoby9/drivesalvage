@@ -1,0 +1,777 @@
+//! Step 4: browse what the scan found and tick what to recover.
+//!
+//! Built for very large volumes: the visible row list is rebuilt only when the view,
+//! filter, search or expanded folders change, and only on-screen rows are laid out.
+
+use crate::app::{App, Step};
+use crate::format;
+use crate::theme::{self, Palette};
+use crate::widgets::{self, callout};
+use eframe::egui::{
+    self, pos2, text::LayoutJob, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Rect,
+    RichText, Sense, Stroke, TextEdit, TextFormat, Ui,
+};
+use salvage_core::{EntryId, EntryState, FileRef, MountedVolume, Session};
+use std::collections::HashSet;
+
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+enum View {
+    #[default]
+    Unset,
+    Volume(usize),
+    Carved,
+}
+
+#[derive(Clone, Copy)]
+enum Row {
+    Entry { index: usize, depth: u16 },
+    Carved(usize),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RowsKey {
+    view: View,
+    search: String,
+    show_deleted: bool,
+    expanded_version: u64,
+}
+
+struct Marks {
+    version: u64,
+    /// Folders that contain a ticked item somewhere below them.
+    partial: HashSet<(usize, EntryId)>,
+    files: u64,
+    bytes: u64,
+}
+
+pub struct State {
+    view: View,
+    expanded: HashSet<(usize, EntryId)>,
+    expanded_version: u64,
+    selected: HashSet<FileRef>,
+    selection_version: u64,
+    search: String,
+    show_deleted: bool,
+    rows: Vec<Row>,
+    rows_key: Option<RowsKey>,
+    marks: Option<Marks>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            view: View::Unset,
+            expanded: HashSet::new(),
+            expanded_version: 0,
+            selected: HashSet::new(),
+            selection_version: 0,
+            search: String::new(),
+            show_deleted: true,
+            rows: Vec::new(),
+            rows_key: None,
+            marks: None,
+        }
+    }
+}
+
+const SEARCH_LIMIT: usize = 200_000;
+const ROW_H: f32 = 26.0;
+const COL_CHECK: f32 = 28.0;
+const COL_SIZE: f32 = 92.0;
+const COL_DATE: f32 = 136.0;
+const COL_COND: f32 = 128.0;
+const INDENT: f32 = 18.0;
+const CELL_GAP: f32 = 12.0;
+
+impl State {
+    /// What to hand to `Session::recover`. Sorted so runs are reproducible.
+    pub fn selection(&self) -> Vec<FileRef> {
+        let mut refs: Vec<FileRef> = self.selected.iter().copied().collect();
+        refs.sort_by_key(|r| match *r {
+            FileRef::Entry { volume, id } => (0, volume, id),
+            FileRef::Carved { index } => (1, index, 0),
+        });
+        refs
+    }
+
+    /// Number of files and bytes the current selection will recover.
+    pub fn summary(&mut self, session: &Session) -> (u64, u64) {
+        let m = self.marks(session);
+        (m.files, m.bytes)
+    }
+
+    fn touch_selection(&mut self) {
+        self.selection_version += 1;
+    }
+
+    fn marks(&mut self, session: &Session) -> &Marks {
+        if self
+            .marks
+            .as_ref()
+            .is_none_or(|m| m.version != self.selection_version)
+        {
+            self.marks = Some(compute_marks(
+                session,
+                &self.selected,
+                self.selection_version,
+            ));
+        }
+        self.marks
+            .get_or_insert_with(|| compute_marks(session, &self.selected, self.selection_version))
+    }
+
+    fn is_checked(&self, vol: &MountedVolume, id: EntryId) -> bool {
+        vol.ancestry(id).iter().any(|e| {
+            self.selected.contains(&FileRef::Entry {
+                volume: vol.index,
+                id: e.id,
+            })
+        })
+    }
+
+    fn set_entry(&mut self, vol: &MountedVolume, id: EntryId, on: bool) {
+        let volume = vol.index;
+        // Ticking or unticking an item overrides any choices made further down.
+        self.selected.retain(|r| match *r {
+            FileRef::Entry {
+                volume: v,
+                id: other,
+            } if v == volume && other != id => !vol.ancestry(other).iter().any(|e| e.id == id),
+            _ => true,
+        });
+        if on {
+            self.selected.insert(FileRef::Entry { volume, id });
+        } else if !self.selected.remove(&FileRef::Entry { volume, id }) {
+            // A ticked ancestor covers this item: replace it by ticking everything on the
+            // way down except the branch that leads to this item.
+            let chain = vol.ancestry(id);
+            if let Some(top) = chain
+                .iter()
+                .position(|e| self.selected.contains(&FileRef::Entry { volume, id: e.id }))
+            {
+                self.selected.remove(&FileRef::Entry {
+                    volume,
+                    id: chain[top].id,
+                });
+                for pair in chain[top..].windows(2) {
+                    let (parent, keep_out) = (pair[0].id, pair[1].id);
+                    for &i in vol.children(Some(parent)) {
+                        let child = vol.entries()[i].id;
+                        if child != keep_out {
+                            self.selected.insert(FileRef::Entry { volume, id: child });
+                        }
+                    }
+                }
+            }
+        }
+        self.touch_selection();
+    }
+}
+
+fn compute_marks(session: &Session, selected: &HashSet<FileRef>, version: u64) -> Marks {
+    let mut partial = HashSet::new();
+    let mut counted: HashSet<(usize, EntryId)> = HashSet::new();
+    let (mut files, mut bytes) = (0u64, 0u64);
+    for r in selected {
+        match *r {
+            FileRef::Entry { volume, id } => {
+                let Some(vol) = session.volumes().get(volume) else {
+                    continue;
+                };
+                for e in vol.ancestry(id).iter().rev().skip(1) {
+                    partial.insert((volume, e.id));
+                }
+                let mut stack = vec![id];
+                while let Some(cur) = stack.pop() {
+                    if !counted.insert((volume, cur)) {
+                        continue;
+                    }
+                    let Some(e) = vol.entry(cur) else { continue };
+                    if e.is_dir {
+                        stack.extend(vol.children(Some(cur)).iter().map(|&i| vol.entries()[i].id));
+                    } else {
+                        files += 1;
+                        bytes += e.size;
+                    }
+                }
+            }
+            FileRef::Carved { index } => {
+                if let Some(c) = session.carved().get(index) {
+                    files += 1;
+                    bytes += c.len;
+                }
+            }
+        }
+    }
+    Marks {
+        version,
+        partial,
+        files,
+        bytes,
+    }
+}
+
+fn build_rows(session: &Session, key: &RowsKey, expanded: &HashSet<(usize, EntryId)>) -> Vec<Row> {
+    match key.view {
+        View::Unset => Vec::new(),
+        View::Carved => {
+            let mut idx: Vec<usize> = (0..session.carved().len()).collect();
+            idx.sort_by(|&a, &b| {
+                let (x, y) = (&session.carved()[a], &session.carved()[b]);
+                x.extension.cmp(&y.extension).then(x.offset.cmp(&y.offset))
+            });
+            let query = key.search.trim().to_lowercase();
+            idx.into_iter()
+                .filter(|&i| query.is_empty() || session.carved()[i].extension.contains(&query))
+                .map(Row::Carved)
+                .collect()
+        }
+        View::Volume(v) => {
+            let Some(vol) = session.volumes().get(v) else {
+                return Vec::new();
+            };
+            let visible =
+                |i: usize| key.show_deleted || vol.entries()[i].state != EntryState::Deleted;
+            let query = key.search.trim().to_lowercase();
+            if !query.is_empty() {
+                return (0..vol.entries().len())
+                    .filter(|&i| {
+                        visible(i) && vol.entries()[i].name.to_lowercase().contains(&query)
+                    })
+                    .take(SEARCH_LIMIT)
+                    .map(|index| Row::Entry { index, depth: 0 })
+                    .collect();
+            }
+            let mut rows = Vec::new();
+            let mut stack: Vec<(usize, u16)> = vol
+                .children(None)
+                .iter()
+                .rev()
+                .filter(|&&i| visible(i))
+                .map(|&i| (i, 0))
+                .collect();
+            while let Some((index, depth)) = stack.pop() {
+                rows.push(Row::Entry { index, depth });
+                let e = &vol.entries()[index];
+                if e.is_dir && expanded.contains(&(v, e.id)) {
+                    stack.extend(
+                        vol.children(Some(e.id))
+                            .iter()
+                            .rev()
+                            .filter(|&&i| visible(i))
+                            .map(|&i| (i, depth.saturating_add(1))),
+                    );
+                }
+            }
+            rows
+        }
+    }
+}
+
+pub fn ui(app: &mut App, ui: &mut Ui) {
+    let p = Palette::of(ui);
+    let Some(session) = app.session.clone() else {
+        callout::info(ui, "Scan a drive first.");
+        return;
+    };
+    let st = &mut app.select;
+
+    if st.view == View::Unset {
+        st.view = session
+            .volumes()
+            .iter()
+            .find(|v| v.is_mounted())
+            .map(|v| View::Volume(v.index))
+            .unwrap_or(if session.carved().is_empty() {
+                View::Unset
+            } else {
+                View::Carved
+            });
+    }
+
+    ui.label(theme::title("Choose files to recover", &p));
+    ui.add_space(2.0);
+    ui.label(theme::subtitle(
+        "Tick files or whole folders. Deleted files are shown in italics.",
+        &p,
+    ));
+    ui.add_space(12.0);
+
+    // Toolbar
+    ui.horizontal(|ui| {
+        ui.add(
+            TextEdit::singleline(&mut st.search)
+                .hint_text("Search by name")
+                .desired_width(260.0),
+        );
+        if !st.search.is_empty() && ui.button("Clear").clicked() {
+            st.search.clear();
+        }
+        ui.add_space(12.0);
+        ui.checkbox(&mut st.show_deleted, "Show deleted files");
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.button("Select none").clicked() {
+                st.selected.clear();
+                st.touch_selection();
+            }
+            if ui
+                .button("Select all")
+                .on_hover_text("Tick everything in the list on the left that is open now")
+                .clicked()
+            {
+                match st.view {
+                    View::Volume(v) => {
+                        if let Some(vol) = session.volumes().get(v) {
+                            for &i in vol.children(None) {
+                                let e = &vol.entries()[i];
+                                if st.show_deleted || e.state != EntryState::Deleted {
+                                    st.selected.insert(FileRef::Entry {
+                                        volume: v,
+                                        id: e.id,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    View::Carved => st
+                        .selected
+                        .extend((0..session.carved().len()).map(|index| FileRef::Carved { index })),
+                    View::Unset => {}
+                }
+                st.touch_selection();
+            }
+        });
+    });
+    ui.add_space(8.0);
+
+    let key = RowsKey {
+        view: st.view,
+        search: st.search.clone(),
+        show_deleted: st.show_deleted,
+        expanded_version: st.expanded_version,
+    };
+    if st.rows_key.as_ref() != Some(&key) {
+        st.rows = build_rows(&session, &key, &st.expanded);
+        st.rows_key = Some(key);
+    }
+    let (files, bytes) = st.summary(&session);
+
+    let footer_h = 52.0;
+    let body_h = (ui.available_height() - footer_h).max(120.0);
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(vec2(220.0, body_h), Layout::top_down(Align::Min), |ui| {
+            sources_list(ui, &p, st, &session);
+        });
+        ui.add_space(10.0);
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), body_h),
+            Layout::top_down(Align::Min),
+            |ui| {
+                widgets::card(ui, |ui| {
+                    ui.set_min_height(body_h - 30.0);
+                    table(ui, &p, st, &session, body_h - 70.0);
+                });
+            },
+        );
+    });
+
+    ui.add_space(8.0);
+    let mut go = false;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!(
+                "{} selected ({})",
+                files_word(files),
+                format::size(bytes)
+            ))
+            .strong(),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_enabled_ui(files > 0, |ui| {
+                if widgets::primary_button(ui, "Recover selected files").clicked() {
+                    go = true;
+                }
+            });
+        });
+    });
+    if go {
+        app.go(Step::Recover);
+    }
+}
+
+fn sources_list(ui: &mut Ui, p: &Palette, st: &mut State, session: &Session) {
+    ui.label(theme::section("Found on the drive", p));
+    ui.add_space(6.0);
+    let mut entries: Vec<(View, String)> = session
+        .volumes()
+        .iter()
+        .filter(|v| v.is_mounted())
+        .map(|v| {
+            let files = v.entries().iter().filter(|e| !e.is_dir).count() as u64;
+            (
+                View::Volume(v.index),
+                format!("{}\n{}", v.display_name(), files_word(files)),
+            )
+        })
+        .collect();
+    if !session.carved().is_empty() {
+        let n = session.carved().len() as u64;
+        entries.push((
+            View::Carved,
+            format!("Found by deep scan\n{}", files_word(n)),
+        ));
+    }
+    ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
+        ui.set_width(220.0);
+        for (view, text) in entries {
+            let button =
+                egui::Button::selectable(st.view == view, text).min_size(vec2(220.0, 44.0));
+            if ui.add(button).clicked() {
+                st.view = view;
+            }
+            ui.add_space(4.0);
+        }
+    });
+}
+
+/// A checkbox painted to fit the row exactly; egui's own enforces a larger minimum size.
+fn tick_box(
+    ui: &mut Ui,
+    p: &Palette,
+    cell: Rect,
+    id: egui::Id,
+    checked: bool,
+    mixed: bool,
+    name: &str,
+) -> bool {
+    let response = ui.interact(cell, id, Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, checked, name));
+    let bx = Rect::from_center_size(cell.center(), vec2(16.0, 16.0));
+    let (fill, stroke) = if checked || mixed {
+        (p.accent, Stroke::NONE)
+    } else {
+        (
+            p.surface,
+            Stroke::new(1.0, if response.hovered() { p.text } else { p.muted }),
+        )
+    };
+    let painter = ui.painter();
+    painter.rect(
+        bx,
+        CornerRadius::same(3),
+        fill,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    let c = bx.center();
+    if checked {
+        let pts = vec![
+            c + vec2(-4.0, 0.5),
+            c + vec2(-1.0, 3.5),
+            c + vec2(4.5, -3.5),
+        ];
+        painter.add(egui::Shape::line(pts, Stroke::new(2.0, p.on_accent)));
+    } else if mixed {
+        painter.line_segment(
+            [c + vec2(-4.0, 0.0), c + vec2(4.0, 0.0)],
+            Stroke::new(2.0, p.on_accent),
+        );
+    }
+    response.clicked()
+}
+
+fn files_word(n: u64) -> String {
+    format!(
+        "{} {}",
+        format::count(n),
+        if n == 1 { "file" } else { "files" }
+    )
+}
+
+/// Fixed column rectangles for one row, so header and rows always line up.
+struct Columns {
+    check: Rect,
+    name: Rect,
+    size: Rect,
+    date: Rect,
+    cond: Rect,
+}
+
+fn columns(row: Rect) -> Columns {
+    let (top, bottom) = (row.top(), row.bottom());
+    let span =
+        |left: f32, right: f32| Rect::from_min_max(pos2(left, top), pos2(right.max(left), bottom));
+    let cond_left = row.right() - COL_COND;
+    let date_left = cond_left - COL_DATE;
+    let size_left = date_left - COL_SIZE;
+    Columns {
+        check: span(row.left(), row.left() + COL_CHECK),
+        name: span(row.left() + COL_CHECK, size_left - CELL_GAP),
+        size: span(size_left, date_left - CELL_GAP * 2.0),
+        date: span(date_left, cond_left - CELL_GAP),
+        cond: span(cond_left, row.right()),
+    }
+}
+
+fn text_at(ui: &Ui, rect: Rect, text: &str, color: Color32, align: Align2) {
+    widgets::paint_clipped(
+        ui.painter(),
+        rect,
+        text,
+        FontId::proportional(14.5),
+        color,
+        align,
+    );
+}
+
+fn header(ui: &mut Ui, p: &Palette, name: &str) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+    let cols = columns(rect);
+    let font = FontId::proportional(13.0);
+    for (r, text, align) in [
+        (cols.name, name, Align2::LEFT_CENTER),
+        (cols.size, "Size", Align2::RIGHT_CENTER),
+        (cols.date, "Modified", Align2::LEFT_CENTER),
+        (cols.cond, "Condition", Align2::LEFT_CENTER),
+    ] {
+        widgets::paint_clipped(ui.painter(), r, text, font.clone(), p.muted, align);
+    }
+    ui.painter().line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        Stroke::new(1.0, p.border),
+    );
+    ui.add_space(2.0);
+}
+
+fn table(ui: &mut Ui, p: &Palette, st: &mut State, session: &Session, height: f32) {
+    let searching = !st.search.trim().is_empty();
+    header(
+        ui,
+        p,
+        if searching {
+            "Name (with folder)"
+        } else {
+            "Name"
+        },
+    );
+    if st.rows.is_empty() {
+        ui.add_space(20.0);
+        ui.label(theme::muted(
+            if searching {
+                "Nothing matches your search."
+            } else {
+                "Nothing to show here."
+            },
+            p,
+        ));
+        return;
+    }
+    if searching && st.rows.len() >= SEARCH_LIMIT {
+        ui.label(theme::muted(
+            format!(
+                "Showing the first {} matches. Type more to narrow it down.",
+                format::count(SEARCH_LIMIT as u64)
+            ),
+            p,
+        ));
+    }
+
+    let partial = st.marks(session).partial.clone();
+    let mut toggle: Option<(Row, bool)> = None;
+    let mut expand: Option<(usize, EntryId)> = None;
+    let rows = st.rows.clone();
+
+    egui::ScrollArea::vertical()
+        .id_salt(("files", format!("{:?}", st.view)))
+        .auto_shrink([false, false])
+        .max_height(height.max(80.0))
+        .show_rows(ui, ROW_H, rows.len(), |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for row in &rows[range] {
+                let (rect, response) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
+                if response.hovered() {
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(4), p.surface_alt);
+                }
+                let cols = columns(rect);
+                match *row {
+                    Row::Entry { index, depth } => {
+                        let View::Volume(v) = st.view else { continue };
+                        let Some(vol) = session.volumes().get(v) else {
+                            continue;
+                        };
+                        let e = &vol.entries()[index];
+                        let checked = st.is_checked(vol, e.id);
+                        let mixed = !checked && e.is_dir && partial.contains(&(v, e.id));
+                        let id = ui.scope_id().with(("tick", v, index));
+                        if tick_box(ui, p, cols.check, id, checked, mixed, &e.name) {
+                            toggle = Some((*row, !checked));
+                        }
+
+                        let indent = if searching {
+                            0.0
+                        } else {
+                            f32::from(depth) * INDENT
+                        };
+                        let arrow = Rect::from_min_size(
+                            cols.name.left_top() + vec2(indent, 0.0),
+                            vec2(18.0, ROW_H),
+                        );
+                        let label_rect = Rect::from_min_max(
+                            pos2(
+                                (arrow.right() + 4.0).min(cols.name.right()),
+                                cols.name.top(),
+                            ),
+                            cols.name.right_bottom(),
+                        );
+                        if e.is_dir && !searching {
+                            let id = ui.scope_id().with(("row", v, index));
+                            let open = st.expanded.contains(&(v, e.id));
+                            let clicked = ui
+                                .interact(arrow.union(label_rect), id, Sense::click())
+                                .clicked();
+                            disclosure(ui, p, arrow, open);
+                            if clicked {
+                                expand = Some((v, e.id));
+                            }
+                        }
+                        let shown = if searching {
+                            vol.path_of(e.id)
+                        } else {
+                            e.name.clone()
+                        };
+                        let shown = if e.is_dir { format!("{shown}/") } else { shown };
+                        let deleted = e.state == EntryState::Deleted;
+                        name_text(
+                            ui,
+                            label_rect,
+                            &shown,
+                            if deleted { p.muted } else { p.text },
+                            deleted,
+                        );
+
+                        if !e.is_dir {
+                            text_at(
+                                ui,
+                                cols.size,
+                                &format::size(e.size),
+                                p.text,
+                                Align2::RIGHT_CENTER,
+                            );
+                        }
+                        if let Some(m) = e.modified {
+                            text_at(
+                                ui,
+                                cols.date,
+                                &format::date_time(m),
+                                p.muted,
+                                Align2::LEFT_CENTER,
+                            );
+                        }
+                        let damaged = !e.is_dir && vol.damaged_bytes(e.id) > 0;
+                        let (cond, color) = match (e.state, damaged) {
+                            (_, true) => ("Damaged", p.bad),
+                            (EntryState::Deleted, false) => ("Deleted", p.warn),
+                            (EntryState::Orphaned, false) => ("Folder lost", p.warn),
+                            (EntryState::Active, false) => ("OK", p.ok),
+                        };
+                        text_at(ui, cols.cond, cond, color, Align2::LEFT_CENTER);
+                    }
+                    Row::Carved(i) => {
+                        let Some(c) = session.carved().get(i) else {
+                            continue;
+                        };
+                        let checked = st.selected.contains(&FileRef::Carved { index: i });
+                        let name = format!("{ext}_{:012X}.{ext}", c.offset, ext = c.extension);
+                        let id = ui.scope_id().with(("tick-carved", i));
+                        if tick_box(ui, p, cols.check, id, checked, false, &name) {
+                            toggle = Some((*row, !checked));
+                        }
+                        text_at(ui, cols.name, &name, p.text, Align2::LEFT_CENTER);
+                        text_at(
+                            ui,
+                            cols.size,
+                            &format::size(c.len),
+                            p.text,
+                            Align2::RIGHT_CENTER,
+                        );
+                        let (cond, color) = if session.bad_map().overlaps(c.offset, c.len) {
+                            ("Damaged", p.bad)
+                        } else if c.exact_length {
+                            ("OK", p.ok)
+                        } else {
+                            ("Size estimated", p.warn)
+                        };
+                        text_at(ui, cols.cond, cond, color, Align2::LEFT_CENTER);
+                    }
+                }
+            }
+        });
+
+    if let Some((v, id)) = expand {
+        if !st.expanded.remove(&(v, id)) {
+            st.expanded.insert((v, id));
+        }
+        st.expanded_version += 1;
+    }
+    if let Some((row, on)) = toggle {
+        match row {
+            Row::Entry { index, .. } => {
+                if let View::Volume(v) = st.view {
+                    if let Some(vol) = session.volumes().get(v) {
+                        let id = vol.entries()[index].id;
+                        st.set_entry(vol, id, on);
+                    }
+                }
+            }
+            Row::Carved(index) => {
+                let r = FileRef::Carved { index };
+                if on {
+                    st.selected.insert(r);
+                } else {
+                    st.selected.remove(&r);
+                }
+                st.touch_selection();
+            }
+        }
+    }
+}
+
+/// Like [`widgets::paint_clipped`] but can render italics, which marks deleted entries.
+fn name_text(ui: &Ui, rect: Rect, text: &str, color: Color32, italics: bool) {
+    let format = TextFormat {
+        font_id: FontId::proportional(14.5),
+        color,
+        italics,
+        ..Default::default()
+    };
+    let mut job = LayoutJob::single_section(text.to_owned(), format);
+    job.wrap.max_width = rect.width().max(1.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    let galley = ui.painter().layout_job(job);
+    let pos = pos2(rect.left(), rect.center().y - galley.size().y / 2.0);
+    ui.painter().with_clip_rect(rect).galley(pos, galley, color);
+}
+
+/// A small painted triangle: egui's default fonts lack reliable arrow glyphs.
+fn disclosure(ui: &Ui, p: &Palette, rect: Rect, open: bool) {
+    let c = rect.center();
+    let pts = if open {
+        vec![
+            c + vec2(-4.5, -2.5),
+            c + vec2(4.5, -2.5),
+            c + vec2(0.0, 3.5),
+        ]
+    } else {
+        vec![
+            c + vec2(-2.5, -4.5),
+            c + vec2(3.5, 0.0),
+            c + vec2(-2.5, 4.5),
+        ]
+    };
+    ui.painter()
+        .add(egui::Shape::convex_polygon(pts, p.muted, Stroke::NONE));
+}

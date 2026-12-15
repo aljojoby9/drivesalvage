@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Hardened runtime is enabled at signing time (codesign --options runtime).
+       The App Sandbox is deliberately NOT enabled: DriveSalvage opens raw disks through
+       /usr/libexec/authopen, which a sandboxed process cannot do. -->
+  <key>com.apple.security.cs.disable-library-validation</key>
+  <false/>
+</dict>
+</plist>

@@ -1,0 +1,19 @@
+[package]
+name = "salvage-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "drivesalvage-cli"
+path = "src/main.rs"
+
+[dependencies]
+salvage-core.workspace = true
+salvage-io.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+env_logger.workspace = true
+log.workspace = true
+ctrlc = "3"
+serde_json.workspace = true

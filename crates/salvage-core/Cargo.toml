@@ -1,0 +1,21 @@
+[package]
+name = "salvage-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+salvage-io.workspace = true
+salvage-device.workspace = true
+salvage-fat.workspace = true
+salvage-ntfs.workspace = true
+salvage-scan.workspace = true
+thiserror.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

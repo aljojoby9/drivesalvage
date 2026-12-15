@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # Pinned so a new compiler's lints cannot break a release build unannounced.
+  RUST_VERSION: "1.100"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  platform:
+    name: Lint and test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal -c clippy,rustfmt
+          rustup default "$RUST_VERSION"
+          if [[ "$RUNNER_OS" == "macOS" ]]; then rustup target add x86_64-apple-darwin; fi
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (Intel macOS)
+        if: runner.os == 'macOS'
+        run: cargo clippy --workspace --target x86_64-apple-darwin -- -D warnings
+      # The fixture corpus is generated on Linux (job below); everything else runs here.
+      - name: Test
+        run: >
+          cargo test --workspace --release --
+          --skip recovers_every_fixture_image
+          --skip survives_randomly_corrupted_images
+
+  fixtures:
+    name: Recovery acceptance tests (generated disk images)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - name: Cache fixture corpus
+        id: corpus
+        uses: actions/cache@v4
+        with:
+          path: fixtures/out
+          key: fixtures-${{ hashFiles('fixtures/*.py', 'fixtures/*.sh') }}
+      - name: Generate fixture corpus
+        if: steps.corpus.outputs.cache-hit != 'true'
+        run: |
+          sudo DRIVESALVAGE_FIXTURE_WORK="$RUNNER_TEMP/dsfix" bash fixtures/make_fixtures.sh
+          sudo chown -R "$(id -u):$(id -g)" fixtures/out
+      - name: Acceptance and corruption soak
+        run: cargo test --release -p salvage-core --test fixtures

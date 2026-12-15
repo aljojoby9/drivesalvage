@@ -1,0 +1,107 @@
+# DriveSalvage
+
+Free file recovery for damaged pen drives, SD cards, HDDs and SSDs on Windows and macOS.
+
+DriveSalvage never writes to the drive you are recovering from. It reads the drive,
+optionally makes a sector-by-sector safety copy first, and copies your files to a
+*different* disk, checking every copied file against the original with SHA-256.
+Repairing or erasing the drive is a separate, optional last step. It unlocks only after
+your files are safe.
+
+## What it can and cannot do
+
+| Situation | Result |
+|---|---|
+| Drive asks to be formatted, shows as RAW, or won't open | Files are usually fully recoverable (FAT12/16/32, exFAT, NTFS; backup boot sectors and mirror tables are used automatically) |
+| Partition table damaged or deleted (MBR, GPT) | Partitions are found again by scanning for filesystems |
+| Recently deleted files | Recovered when their space has not been reused (best effort; FAT loses the first letter of short names) |
+| Drive was quick-formatted | Deep scan finds photos, documents, archives, audio and video by their content (names and folders are lost) |
+| Bad sectors | Unreadable areas are skipped and retried; affected files are marked **Damaged** and the report lists exactly which |
+| Physically dead drive (not detected, clicking) | No software can help; a professional lab is needed |
+
+No recovery tool can promise 100%: bytes on sectors that physically cannot be read are
+gone. What DriveSalvage does guarantee is that it never makes things worse, and that
+it tells you exactly which files came back complete.
+
+## Using it
+
+1. **Install.** Windows: run `DriveSalvage-Setup-<version>-x64.exe`. macOS: open the
+   `.dmg` and drag DriveSalvage to Applications.
+2. **Choose source.** Pick the drive, or a disk image you saved earlier. On Windows the
+   app runs as administrator, which raw disk access requires. On macOS you are asked for
+   your password when the drive is opened.
+3. **Protect (recommended for failing drives).** Make a safety copy on another disk. It
+   can be paused and resumed. Everything after this works from the copy.
+4. **Scan.** A quick scan reads the folders. Use **Deep scan** for formatted drives or
+   when nothing is found.
+5. **Select files** and **Recover** them to a folder on a different disk. A report
+   (`DriveSalvage report.html`, `.csv`, `.json`) is written next to the files.
+6. **Fix the drive (optional).** Run the system's disk check, or erase and reformat.
+   This step is the only one that changes the drive.
+
+Logs are in `%LOCALAPPDATA%\DriveSalvage\logs` (Windows) or
+`~/Library/Logs/DriveSalvage` (macOS). *About → Open log folder* opens them.
+
+### Command line
+
+`drivesalvage-cli` is installed next to the app, for IT staff and scripting:
+
+```
+drivesalvage-cli list
+drivesalvage-cli image 2 D:\rescue\stick.img
+drivesalvage-cli scan D:\rescue\stick.img --deep
+drivesalvage-cli recover D:\rescue\stick.img E:\recovered --all
+drivesalvage-cli repair 2 --check --i-have-recovered-my-data "E:\recovered\DriveSalvage Recovery <date>"
+```
+
+`repair` refuses to run unless it is given a complete image of that exact drive or a
+finished recovery folder made from it, and it asks you to type the drive's model name.
+
+## Security warnings on first launch
+
+Until releases are code-signed (see [docs/RELEASING.md](docs/RELEASING.md)):
+
+- **Windows** shows "Windows protected your PC". Click **More info → Run anyway**.
+- **macOS** says the app "cannot be opened". Right-click the app, choose **Open**, then
+  **Open** again (or *System Settings → Privacy & Security → Open Anyway*).
+
+Signed releases do not show these warnings.
+
+## Requirements
+
+- Windows 10 or 11 (64-bit), or macOS 11 Big Sur or later (Intel or Apple silicon).
+- Administrator rights on Windows; an administrator password on macOS.
+- A second disk with enough free space for the recovered files (and for the safety copy,
+  which is the size of the whole drive).
+- Graphics: DirectX 12 on Windows (on virtual machines and Remote Desktop, Windows'
+  built-in software renderer is used) or Metal on macOS.
+
+## Development
+
+Rust workspace (pinned toolchain in CI: 1.100).
+
+| Crate | Purpose |
+|---|---|
+| `salvage-io` | Read-only block sources, bad-sector map, shared types |
+| `salvage-device` | Device listing, raw read-only access, imaging, destination safety checks, repair commands (Windows, macOS) |
+| `salvage-fat`, `salvage-ntfs` | Filesystem readers that tolerate damage |
+| `salvage-scan` | Partition detection (MBR/GPT/backup GPT/signature scan) and file carving |
+| `salvage-core` | Sessions, recovery with verification, reports, repair authorization: the API the apps use |
+| `salvage-gui` | The DriveSalvage app (egui) |
+| `salvage-cli` | `drivesalvage-cli` |
+
+```
+cargo test --workspace --release
+cargo clippy --workspace --all-targets -- -D warnings
+cargo run -p salvage-gui -- path\to\disk.img     # opens an image directly
+```
+
+The recovery acceptance tests run against generated disk images (FAT12/16/32, exFAT,
+NTFS, MBR/GPT, deliberately corrupted variants, and a carving corpus). Generate them on
+Linux or WSL as root:
+
+```
+wsl -d Ubuntu -u root -- bash fixtures/make_fixtures.sh
+```
+
+Releases: see [docs/RELEASING.md](docs/RELEASING.md).

@@ -1,0 +1,21 @@
+[package]
+name = "salvage-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "DriveSalvage"
+path = "src/main.rs"
+
+[dependencies]
+salvage-core.workspace = true
+salvage-io.workspace = true
+eframe.workspace = true
+rfd.workspace = true
+env_logger.workspace = true
+log.workspace = true
+fs4 = "1"
+
+[build-dependencies]
+winresource.workspace = true

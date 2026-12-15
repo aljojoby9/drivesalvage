@@ -1,0 +1,14 @@
+[package]
+name = "salvage-io"
+description = "Shared read-only block I/O primitives and filesystem-reader contracts for DriveSalvage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

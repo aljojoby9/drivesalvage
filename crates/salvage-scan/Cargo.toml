@@ -1,0 +1,14 @@
+[package]
+name = "salvage-scan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+salvage-io.workspace = true
+thiserror.workspace = true
+log.workspace = true
+crc32fast = "1"
+
+[dev-dependencies]
+tempfile.workspace = true
