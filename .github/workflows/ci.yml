@@ -41,7 +41,7 @@ jobs:
         run: >
           cargo test --workspace --release --
           --skip recovers_every_fixture_image
-          --skip survives_randomly_corrupted_images
+          --skip survives_random_corruption
 
   fixtures:
     name: Recovery acceptance tests (generated disk images)
