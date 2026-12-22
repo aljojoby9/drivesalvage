@@ -75,6 +75,24 @@ pub(crate) fn list_devices() -> Result<Vec<DeviceInfo>> {
     Ok(devices)
 }
 
+pub(crate) fn device_signature() -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut names: Vec<_> = ["/dev", "/Volumes"]
+        .iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flatten()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            !e.path().starts_with("/dev") || e.file_name().to_string_lossy().starts_with("disk")
+        })
+        .map(|e| e.path())
+        .collect();
+    names.sort();
+    let mut h = DefaultHasher::new();
+    names.hash(&mut h);
+    h.finish()
+}
+
 pub(crate) fn has_raw_access() -> bool {
     true
 }

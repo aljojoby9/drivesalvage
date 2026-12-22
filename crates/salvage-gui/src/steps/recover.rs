@@ -390,14 +390,15 @@ fn results(app: &mut App, ui: &mut Ui, p: &Palette, report: &RecoveryReport) {
                     for f in problems.iter().take(PROBLEM_ROWS) {
                         ui.horizontal(|ui| {
                             let (text, color) = match &f.status {
-                                FileStatus::Damaged { bad_bytes } => (
-                                    format!("Damaged ({} unreadable)", format::size(*bad_bytes)),
-                                    p.warn,
-                                ),
                                 FileStatus::Failed { reason } => {
                                     (format!("Not recovered: {reason}"), p.bad)
                                 }
-                                FileStatus::Intact => (String::new(), p.ok),
+                                FileStatus::Unconfirmed => {
+                                    (format!("Check: {}", f.status.problem(format::size)), p.warn)
+                                }
+                                status => {
+                                    (format!("Damaged: {}", status.problem(format::size)), p.warn)
+                                }
                             };
                             ui.add_sized(
                                 [260.0, 20.0],

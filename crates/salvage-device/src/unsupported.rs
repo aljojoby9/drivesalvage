@@ -16,6 +16,10 @@ pub(crate) fn list_devices() -> Result<Vec<DeviceInfo>> {
     unsupported()
 }
 
+pub(crate) fn device_signature() -> u64 {
+    0
+}
+
 pub(crate) fn has_raw_access() -> bool {
     false
 }

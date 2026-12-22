@@ -62,3 +62,61 @@ pub fn free_space(path: &Path) -> Option<u64> {
 }
 
 pub const IS_WINDOWS: bool = cfg!(windows);
+
+/// Keeps the computer from going to sleep during long scans and copies. The screen may
+/// still turn off.
+#[derive(Default)]
+pub struct KeepAwake {
+    active: bool,
+    #[cfg(target_os = "macos")]
+    helper: Option<std::process::Child>,
+}
+
+impl KeepAwake {
+    /// Must always be called from the same thread; Windows ties the request to it.
+    pub fn set(&mut self, active: bool) {
+        if self.active != active {
+            self.active = active;
+            self.apply(active);
+        }
+    }
+
+    #[cfg(windows)]
+    fn apply(&mut self, active: bool) {
+        use windows_sys::Win32::System::Power::{
+            SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
+        };
+        let wanted = if active { ES_SYSTEM_REQUIRED } else { 0 };
+        // SAFETY: takes flags by value and touches no memory of ours.
+        if unsafe { SetThreadExecutionState(ES_CONTINUOUS | wanted) } == 0 {
+            log::warn!("Windows refused the request to stay awake");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn apply(&mut self, active: bool) {
+        if let Some(mut old) = self.helper.take() {
+            let _ = old.kill();
+            let _ = old.wait();
+        }
+        if active {
+            // `-w` ends the helper with this process, even after a crash.
+            let started = Command::new("/usr/bin/caffeinate")
+                .args(["-i", "-w", &std::process::id().to_string()])
+                .spawn();
+            match started {
+                Ok(child) => self.helper = Some(child),
+                Err(e) => log::warn!("cannot keep the Mac awake: {e}"),
+            }
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    fn apply(&mut self, _active: bool) {}
+}
+
+impl Drop for KeepAwake {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}

@@ -150,6 +150,9 @@ pub struct DetectedVolume {
 pub struct DetectOptions {
     /// Also scan the whole surface for boot sectors of lost partitions. Slow.
     pub deep: bool,
+    /// Never scan the surface, even when no partition table is found. For callers that
+    /// run a deep scan afterwards, which looks for lost partitions itself.
+    pub tables_only: bool,
 }
 
 // ---------- carving (implemented by salvage-scan) ----------
@@ -176,6 +179,13 @@ pub enum CarvedKind {
     OleCompound,
     /// EBML container: mkv, webm.
     Matroska,
+    Flac,
+    /// ogg, opus, ogv.
+    Ogg,
+    /// Photoshop: psd, psb.
+    Psd,
+    /// Fujifilm RAW.
+    Raf,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -188,6 +198,8 @@ pub struct CarvedFile {
     /// True when the length came from the format's own structure (exact end found);
     /// false when it was estimated and the file may contain trailing junk.
     pub exact_length: bool,
+    /// Unix seconds, from the photo's or video's own metadata.
+    pub taken: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

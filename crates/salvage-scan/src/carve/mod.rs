@@ -2,21 +2,27 @@
 
 mod bmp;
 mod ebml;
+mod flac;
 mod gif;
 mod isomedia;
 mod jpeg;
 mod mp3;
+mod ogg;
 mod ole;
 mod pdf;
 mod png;
+mod psd;
+mod raf;
 mod rar;
 mod reader;
 mod riff;
 mod sevenzip;
 mod sqlite;
+mod taken;
 mod tiff;
 mod zip;
 
+use crate::cache::CachedSource;
 use crate::progress::Throttle;
 use reader::Reader;
 use salvage_io::model::{CarveOptions, CarvedFile, CarvedKind, ScanProgress};
@@ -34,15 +40,33 @@ pub(crate) struct Found {
     pub ext: &'static str,
 }
 
-/// Remembers failed forward searches so a long run of lookalike headers cannot make
-/// the scan quadratic. Offsets are exclusive ends of regions known to hold no
-/// terminator.
-#[derive(Default)]
-pub(crate) struct Memo {
-    zip_no_end_until: u64,
+/// Longest claimed file that is trusted without looking inside it.
+const TRUSTED_CLAIM: u64 = 1 << 20;
+/// Smallest file accepted inside a claimed one. Video frames stored as JPEG and cover
+/// pictures are smaller; photos that overwrote part of an old video are larger.
+const MIN_NESTED: u64 = 256 << 10;
+const NESTED_ALIGN: u64 = 4096;
+
+/// These formats state their length up front. If the file was partly overwritten the
+/// header still promises the full length, so newer files may be hiding inside.
+fn length_is_a_claim(kind: CarvedKind) -> bool {
+    matches!(
+        kind,
+        CarvedKind::IsoMedia
+            | CarvedKind::Riff
+            | CarvedKind::Matroska
+            | CarvedKind::Sqlite
+            | CarvedKind::Raf
+            | CarvedKind::Psd
+    )
 }
 
-const KINDS: [CarvedKind; 15] = [
+#[derive(Default)]
+pub(crate) struct Memo {
+    zip_ends: zip::EndIndex,
+}
+
+const KINDS: [CarvedKind; 19] = [
     CarvedKind::Jpeg,
     CarvedKind::Png,
     CarvedKind::Gif,
@@ -58,6 +82,10 @@ const KINDS: [CarvedKind; 15] = [
     CarvedKind::Sqlite,
     CarvedKind::OleCompound,
     CarvedKind::Matroska,
+    CarvedKind::Flac,
+    CarvedKind::Ogg,
+    CarvedKind::Psd,
+    CarvedKind::Raf,
 ];
 
 /// The first byte of each format's signature, used to avoid running checks on every
@@ -79,6 +107,10 @@ fn first_bytes(kind: CarvedKind) -> &'static [u8] {
         CarvedKind::Sqlite => b"S",
         CarvedKind::OleCompound => &[0xD0],
         CarvedKind::Matroska => &[0x1A],
+        CarvedKind::Flac => b"f",
+        CarvedKind::Ogg => b"O",
+        CarvedKind::Psd => b"8",
+        CarvedKind::Raf => b"F",
     }
 }
 
@@ -106,6 +138,10 @@ fn quick_match(kind: CarvedKind, w: &[u8]) -> bool {
         CarvedKind::Sqlite => w.starts_with(b"SQLite format 3\0"),
         CarvedKind::OleCompound => w.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]),
         CarvedKind::Matroska => w.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]),
+        CarvedKind::Flac => w.starts_with(b"fLaC"),
+        CarvedKind::Ogg => w.starts_with(b"OggS\0\x02"),
+        CarvedKind::Psd => w.starts_with(b"8BPS"),
+        CarvedKind::Raf => w.starts_with(b"FUJIFILMCCD-RAW "),
     }
 }
 
@@ -132,6 +168,10 @@ fn validate(
         CarvedKind::Sqlite => sqlite::validate(r, off, limit),
         CarvedKind::OleCompound => ole::validate(r, off, limit),
         CarvedKind::Matroska => ebml::validate(r, off, limit),
+        CarvedKind::Flac => flac::validate(r, off, limit),
+        CarvedKind::Ogg => ogg::validate(r, off, limit),
+        CarvedKind::Psd => psd::validate(r, off, limit),
+        CarvedKind::Raf => raf::validate(r, off, limit),
     }
 }
 
@@ -139,13 +179,18 @@ fn align_up(v: u64, a: u64) -> u64 {
     v.div_ceil(a).saturating_mul(a)
 }
 
-pub fn carve(
+/// Finds files by their content. `on_data` sees every stretch of the source the scan reads,
+/// so other whole-surface searches can share the same pass over a slow drive.
+pub(crate) fn carve_with(
     src: &dyn BlockSource,
     opts: &CarveOptions,
+    on_data: &mut dyn FnMut(u64, &[u8]),
     progress: &mut dyn FnMut(&ScanProgress),
     on_found: &mut dyn FnMut(&CarvedFile),
     cancel: &CancelToken,
 ) -> Result<Vec<CarvedFile>> {
+    let cached = CachedSource::new(src);
+    let src: &dyn BlockSource = &cached;
     let total = src.len();
     let align = match opts.alignment {
         0 => 512,
@@ -158,7 +203,7 @@ pub fn carve(
     };
 
     // Per first byte, a bitmask of the enabled kinds that can start with it.
-    let mut table = [0u16; 256];
+    let mut table = [0u32; 256];
     for (idx, &kind) in KINDS.iter().enumerate() {
         if opts.kinds.is_empty() || opts.kinds.contains(&kind) {
             for &b in first_bytes(kind) {
@@ -174,6 +219,8 @@ pub fn carve(
     let mut results: Vec<CarvedFile> = Vec::new();
     let mut throttle = Throttle::new();
     let mut pos = 0u64;
+    // The claimed file being looked through: its index in `results` and where it ends.
+    let mut claimed: Option<(usize, u64)> = None;
 
     progress(&ScanProgress {
         position: 0,
@@ -191,6 +238,7 @@ pub fn carve(
                 source,
             })?;
         let window_end = pos + want.min(chunk) as u64;
+        on_data(pos, &buf[..want.min(chunk)]);
 
         let mut q = pos;
         while q < window_end {
@@ -216,15 +264,36 @@ pub fn carve(
                 if let Some((kind, f)) = hit {
                     let len = f.len.clamp(1, limit);
                     let exact = f.exact && len == f.len;
-                    let file = CarvedFile {
+                    if let Some((outer, end)) = claimed.filter(|&(_, end)| q < end) {
+                        let independent = exact
+                            && len >= MIN_NESTED
+                            && (q - results[outer].offset).is_multiple_of(NESTED_ALIGN)
+                            && q + len <= end;
+                        if !independent {
+                            q += align;
+                            continue;
+                        }
+                        // Something newer lives here, so the outer file is not whole.
+                        results[outer].exact_length = false;
+                    }
+                    let mut file = CarvedFile {
                         offset: q,
                         len,
                         kind,
                         extension: f.ext.to_string(),
                         exact_length: exact,
+                        taken: None,
                     };
+                    file.taken = taken::taken(&mut reader, &file);
                     on_found(&file);
                     results.push(file);
+                    if exact && len > TRUSTED_CLAIM && length_is_a_claim(kind) {
+                        if claimed.is_none_or(|(_, end)| q + len > end) {
+                            claimed = Some((results.len() - 1, q + len));
+                        }
+                        q += align;
+                        continue;
+                    }
                     // Skipping past a confirmed file keeps embedded thumbnails and zip
                     // members out of the results; estimates may be wrong, so rescan inside.
                     q = if exact {
@@ -252,4 +321,101 @@ pub fn carve(
         found: results.len() as u64,
     });
     Ok(results)
+}
+
+pub fn carve(
+    src: &dyn BlockSource,
+    opts: &CarveOptions,
+    progress: &mut dyn FnMut(&ScanProgress),
+    on_found: &mut dyn FnMut(&CarvedFile),
+    cancel: &CancelToken,
+) -> Result<Vec<CarvedFile>> {
+    carve_with(src, opts, &mut |_, _| {}, progress, on_found, cancel)
+}
+
+#[cfg(test)]
+pub(crate) mod test_util {
+    use super::*;
+    use salvage_io::MemorySource;
+
+    pub(crate) fn carve_disk(disk: Vec<u8>) -> Vec<CarvedFile> {
+        carve(
+            &MemorySource::new(disk, "test"),
+            &CarveOptions::default(),
+            &mut |_| {},
+            &mut |_| {},
+            &CancelToken::new(),
+        )
+        .unwrap()
+    }
+
+    /// Carves `file` placed before a run of zeros; returns (extension, length, exact).
+    pub(crate) fn carve_one(file: &[u8]) -> Option<(String, u64, bool)> {
+        let mut disk = file.to_vec();
+        disk.resize(file.len().next_multiple_of(512) + (256 << 10), 0);
+        let first = carve_disk(disk).into_iter().find(|f| f.offset == 0)?;
+        Some((first.extension, first.len, first.exact_length))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_util::carve_disk;
+
+    /// A one-entry stored ZIP; `whole` = false drops its directory, like a cut-off download.
+    fn zip(whole: bool) -> Vec<u8> {
+        let mut local =
+            b"PK\x03\x04\x14\0\0\0\0\0\0\0\0\0\0\0\0\0\x05\0\0\0\x05\0\0\0\x01\0\0\0a".to_vec();
+        local.extend_from_slice(b"hello");
+        if !whole {
+            return local;
+        }
+        let cd_at = local.len() as u32;
+        let mut cd = vec![0u8; 46];
+        cd[..4].copy_from_slice(b"PK\x01\x02");
+        cd[28] = 1;
+        cd.push(b'a');
+        let mut end = b"PK\x05\x06\0\0\0\0\x01\0\x01\0".to_vec();
+        end.extend_from_slice(&(cd.len() as u32).to_le_bytes());
+        end.extend_from_slice(&cd_at.to_le_bytes());
+        end.extend_from_slice(&[0, 0]);
+        [local, cd, end].concat()
+    }
+
+    #[test]
+    fn a_cut_off_zip_does_not_hide_the_next_one() {
+        let mut disk = vec![0u8; 64 << 10];
+        for (at, whole) in [(0, false), (4096, false), (8192, true), (16384, true)] {
+            let z = zip(whole);
+            disk[at..at + z.len()].copy_from_slice(&z);
+        }
+        let found: Vec<u64> = carve_disk(disk).iter().map(|f| f.offset).collect();
+        assert_eq!(found, [8192, 16384]);
+    }
+
+    fn jpeg(size: usize) -> Vec<u8> {
+        let mut f = b"\xFF\xD8\xFF\xC0\0\x0B\x08\0\x10\0\x10\x01\x01\x11\0".to_vec();
+        f.extend_from_slice(b"\xFF\xDA\0\x08\x01\x01\0\0\x3F\0");
+        f.resize(size - 2, 0x55);
+        f.extend_from_slice(&[0xFF, 0xD9]);
+        f
+    }
+
+    #[test]
+    fn photo_that_overwrote_part_of_an_old_video_is_found() {
+        let mut disk = b"\0\0\0\x10ftypisom\0\0\0\0\0\x40\0\0mdat".to_vec();
+        disk.resize(6 << 20, 0x77);
+        let photo = jpeg(500_000);
+        disk[1 << 20..(1 << 20) + photo.len()].copy_from_slice(&photo);
+        // A video frame stored as JPEG: small, so it belongs to the video.
+        let frame = jpeg(20_000);
+        disk[2 << 20..(2 << 20) + frame.len()].copy_from_slice(&frame);
+
+        let found = carve_disk(disk);
+        let got: Vec<_> = found
+            .iter()
+            .map(|f| (f.offset, f.extension.as_str(), f.exact_length))
+            .collect();
+        assert_eq!(got, [(0, "mp4", false), (1 << 20, "jpg", true)]);
+    }
 }

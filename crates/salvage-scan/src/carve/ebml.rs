@@ -165,9 +165,7 @@ fn walk_children(r: &mut Reader, off: u64, mut at: u64, limit: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::super::carve;
-    use salvage_io::model::CarveOptions;
-    use salvage_io::{CancelToken, MemorySource};
+    use super::super::test_util::carve_one;
 
     const UNKNOWN: Option<usize> = None;
 
@@ -213,23 +211,6 @@ mod tests {
     fn segment(size: Option<usize>, children: &[Vec<u8>]) -> Vec<u8> {
         let body = children.concat();
         sized(0x1853_8067, size.map(|_| body.len()), &body)
-    }
-
-    /// Carves `file` placed before a run of zeros; returns (extension, length, exact).
-    fn carve_one(file: &[u8]) -> Option<(String, u64, bool)> {
-        let mut disk = file.to_vec();
-        disk.resize(256 * 1024, 0);
-        let src = MemorySource::new(disk, "test");
-        let found = carve(
-            &src,
-            &CarveOptions::default(),
-            &mut |_| {},
-            &mut |_| {},
-            &CancelToken::new(),
-        )
-        .unwrap();
-        let first = found.into_iter().find(|f| f.offset == 0)?;
-        Some((first.extension, first.len, first.exact_length))
     }
 
     fn info() -> Vec<u8> {

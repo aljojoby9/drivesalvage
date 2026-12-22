@@ -16,6 +16,10 @@ rfd.workspace = true
 env_logger.workspace = true
 log.workspace = true
 fs4 = "1"
+image.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
 
 [build-dependencies]
 winresource.workspace = true

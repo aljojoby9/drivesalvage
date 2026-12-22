@@ -299,20 +299,38 @@ impl Geometry {
     }
 }
 
-/// Contiguous run starting at `first`, clipped to the last valid cluster.
-pub(crate) fn contiguous_run(first: u32, wanted: u64, max_cluster: u32) -> (Vec<Run>, bool) {
+/// Clusters a deleted file most likely occupied, clipped to the last valid cluster.
+///
+/// Its chain is gone, so it is assumed to run on from `first`. Clusters in use by other
+/// files are stepped over: files are written into free space, so the file either went
+/// around them or lost those parts anyway. If even the first cluster is taken the file was
+/// overwritten and there is nothing to step around.
+pub(crate) fn deleted_runs(
+    table: Option<&Table>,
+    first: u32,
+    wanted: u64,
+    max_cluster: u32,
+) -> (Vec<Run>, bool) {
     if first < 2 || first > max_cluster || wanted == 0 {
         return (Vec::new(), wanted > 0);
     }
-    let available = u64::from(max_cluster) - u64::from(first) + 1;
-    let count = wanted.min(available);
-    (
-        vec![Run {
-            first,
-            count: count as u32,
-        }],
-        count < wanted,
-    )
+    let around = table.filter(|t| t.is_free(first));
+    let mut runs: Vec<Run> = Vec::new();
+    let mut left = wanted;
+    for c in first..=max_cluster {
+        if left == 0 {
+            break;
+        }
+        if around.is_some_and(|t| !t.is_free(c)) {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(r) if r.first + r.count == c => r.count += 1,
+            _ => runs.push(Run { first: c, count: 1 }),
+        }
+        left -= 1;
+    }
+    (runs, left > 0)
 }
 
 /// The set of table copies plus a loop-safe walker; picks the best copy per chain.

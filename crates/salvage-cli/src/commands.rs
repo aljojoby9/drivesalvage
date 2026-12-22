@@ -143,7 +143,10 @@ fn phase_name(phase: ImagingPhase) -> &'static str {
 fn scan_session(source: &str, deep: bool, carve: bool, cancel: &CancelToken) -> Result<Session> {
     let mut session = open_source(source)?;
     let opts = ScanOptions {
-        detect: salvage_core::DetectOptions { deep },
+        detect: salvage_core::DetectOptions {
+            deep,
+            ..Default::default()
+        },
         carve,
         ..ScanOptions::default()
     };
@@ -438,15 +441,8 @@ pub fn recover(args: &RecoverArgs, cancel: &CancelToken) -> Result<ExitCode> {
         .filter(|f| !matches!(f.status, FileStatus::Intact))
     {
         match &f.status {
-            FileStatus::Damaged { bad_bytes } => {
-                println!(
-                    "  damaged: {} ({} unreadable)",
-                    f.source,
-                    human_size(*bad_bytes)
-                )
-            }
             FileStatus::Failed { reason } => println!("  failed:  {} ({reason})", f.source),
-            FileStatus::Intact => {}
+            status => println!("  check:   {} ({})", f.source, status.problem(human_size)),
         }
     }
     println!("Output:     {}", report.dest_dir.display());

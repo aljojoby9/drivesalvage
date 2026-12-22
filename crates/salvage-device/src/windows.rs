@@ -21,8 +21,9 @@ use windows_sys::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, GetDiskFreeSpaceExW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING,
+    CreateFileW, GetDiskFreeSpaceExW, GetLogicalDrives, GetVolumeNameForVolumeMountPointW,
+    GetVolumePathNameW, FILE_SHARE_READ, FILE_SHARE_WRITE, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+    OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Ioctl::{
     DISK_GEOMETRY_EX, GET_LENGTH_INFORMATION, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
@@ -61,6 +62,25 @@ pub(crate) fn list_devices() -> Result<Vec<DeviceInfo>> {
         )));
     }
     parse_disks(&output.stdout)
+}
+
+const MAX_PROBED_DISKS: u32 = 64;
+
+pub(crate) fn device_signature() -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    // SAFETY: takes no arguments and only reads system state.
+    unsafe { GetLogicalDrives() }.hash(&mut h);
+    for n in 0..MAX_PROBED_DISKS {
+        // Zero access rights: metadata only, and it needs no administrator rights.
+        let Ok(handle) = open_handle(OsStr::new(&format!("{PHYSICAL_DRIVE_PREFIX}{n}")), 0) else {
+            continue;
+        };
+        let mut geometry = [0u64; 64];
+        let size = query_ioctl(&handle, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, &mut geometry).ok();
+        (n, size.is_some(), geometry[..4].to_vec()).hash(&mut h);
+    }
+    h.finish()
 }
 
 pub(crate) fn has_raw_access() -> bool {

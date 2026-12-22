@@ -10,6 +10,7 @@ mod dirimage;
 mod exfat;
 mod fat;
 mod flat;
+mod lost_high;
 mod table;
 mod util;
 

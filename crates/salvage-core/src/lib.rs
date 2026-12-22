@@ -11,7 +11,8 @@ mod recover;
 mod session;
 
 pub use recover::{
-    FileStatus, RecoverOptions, RecoveredFile, RecoveryProgress, RecoveryReport, REPORT_JSON,
+    carved_name, FileStatus, RecoverOptions, RecoveredFile, RecoveryProgress, RecoveryReport,
+    REPORT_JSON,
 };
 pub use session::{
     FileRef, MountedVolume, ScanOptions, ScanPhase, ScanUpdate, Session, SourceInfo, TreeNode,
@@ -30,6 +31,11 @@ use std::path::Path;
 /// Lists physical storage devices. Does not require administrator rights.
 pub fn list_devices() -> Result<Vec<DeviceInfo>> {
     backend::list_devices()
+}
+
+/// A cheap value that changes when drives are connected or removed; safe to poll.
+pub fn device_signature() -> u64 {
+    backend::device_signature()
 }
 
 /// True when the process can open raw devices (Windows: elevated; macOS: authopen is used,
@@ -69,7 +75,13 @@ pub struct RepairAuthorization {
 impl RepairAuthorization {
     /// Granted after a recovery run from this device (or its image) completed.
     pub fn from_recovery(device: &DeviceInfo, report: &RecoveryReport) -> Result<Self> {
-        Self::check_recovery(device, report.completed, report.source_device.as_ref())
+        let recovered = report.intact + report.damaged;
+        Self::check_recovery(
+            device,
+            report.completed,
+            recovered,
+            report.source_device.as_ref(),
+        )
     }
 
     /// Granted after a complete image of this device exists.
@@ -78,6 +90,9 @@ impl RepairAuthorization {
             return Err(SalvageError::Unsafe(
                 "image of this device is not complete".into(),
             ));
+        }
+        if report.rescued == 0 {
+            return Err(nothing_rescued());
         }
         Ok(Self {
             device_id: device.id.clone(),
@@ -112,6 +127,9 @@ impl RepairAuthorization {
                 "the image is unfinished; resume it until it completes".into(),
             ));
         }
+        if map.bad_ranges.iter().map(|r| r.len).sum::<u64>() >= map.total {
+            return Err(nothing_rescued());
+        }
         Ok(Self {
             device_id: device.id.clone(),
         })
@@ -123,6 +141,10 @@ impl RepairAuthorization {
         #[derive(serde::Deserialize)]
         struct Proof {
             completed: bool,
+            #[serde(default)]
+            intact: u64,
+            #[serde(default)]
+            damaged: u64,
             source_device: Option<DeviceInfo>,
         }
         let path = folder.join(REPORT_JSON);
@@ -138,14 +160,25 @@ impl RepairAuthorization {
                 path.display()
             ))
         })?;
-        Self::check_recovery(device, proof.completed, proof.source_device.as_ref())
+        Self::check_recovery(
+            device,
+            proof.completed,
+            proof.intact + proof.damaged,
+            proof.source_device.as_ref(),
+        )
     }
 
     fn check_recovery(
         device: &DeviceInfo,
         completed: bool,
+        recovered: u64,
         source: Option<&DeviceInfo>,
     ) -> Result<Self> {
+        if recovered == 0 {
+            return Err(SalvageError::Unsafe(
+                "that recovery did not save a single file".into(),
+            ));
+        }
         if !completed {
             return Err(SalvageError::Unsafe("recovery did not complete".into()));
         }
@@ -161,6 +194,10 @@ impl RepairAuthorization {
             device_id: device.id.clone(),
         })
     }
+}
+
+fn nothing_rescued() -> SalvageError {
+    SalvageError::Unsafe("nothing on this device could be read, so the image holds no data".into())
 }
 
 /// Describes exactly which commands a repair would run, for display before confirmation.
@@ -191,8 +228,8 @@ pub fn repair_device(
 mod backend {
     use super::*;
     pub use salvage_device::{
-        check_destination, create_image as image_source, has_raw_access, list_devices, plan_repair,
-        repair_device,
+        check_destination, create_image as image_source, device_signature, has_raw_access,
+        list_devices, plan_repair, repair_device,
     };
 
     pub fn create_image(
@@ -269,6 +306,12 @@ mod authorization_tests {
             ),
         );
         assert!(RepairAuthorization::from_image_file(&device("disk9"), &image).is_err());
+        let unreadable = tempfile::tempdir().unwrap();
+        let blank = write_image(
+            unreadable.path(),
+            &format!(r#"{{"start":0,"len":{SIZE},"state":"bad"}}"#),
+        );
+        assert!(RepairAuthorization::from_image_file(&device("disk9"), &blank).is_err());
         fs::remove_file(salvage_device::map_path_for(&image)).unwrap();
         assert!(RepairAuthorization::from_image_file(&device("disk9"), &image).is_err());
     }
@@ -276,23 +319,25 @@ mod authorization_tests {
     #[test]
     fn recovery_folder_must_be_complete_and_from_this_device() {
         let dir = tempfile::tempdir().unwrap();
-        let write = |completed: bool, source: Option<DeviceInfo>| {
-            let json =
-                serde_json::json!({ "completed": completed, "source_device": source, "files": [] });
+        let write = |completed: bool, intact: u64, source: Option<DeviceInfo>| {
+            let json = serde_json::json!({ "completed": completed, "intact": intact, "source_device": source, "files": [] });
             fs::write(dir.path().join(REPORT_JSON), json.to_string()).unwrap();
         };
         let dev = device("disk9");
 
-        write(true, Some(dev.clone()));
+        write(true, 1, Some(dev.clone()));
         assert!(RepairAuthorization::from_recovery_folder(&dev, dir.path()).is_ok());
 
-        write(false, Some(dev.clone()));
+        write(true, 0, Some(dev.clone()));
         assert!(RepairAuthorization::from_recovery_folder(&dev, dir.path()).is_err());
 
-        write(true, Some(device("disk3")));
+        write(false, 1, Some(dev.clone()));
         assert!(RepairAuthorization::from_recovery_folder(&dev, dir.path()).is_err());
 
-        write(true, None);
+        write(true, 1, Some(device("disk3")));
+        assert!(RepairAuthorization::from_recovery_folder(&dev, dir.path()).is_err());
+
+        write(true, 1, None);
         assert!(RepairAuthorization::from_recovery_folder(&dev, dir.path()).is_err());
 
         let empty = tempfile::tempdir().unwrap();

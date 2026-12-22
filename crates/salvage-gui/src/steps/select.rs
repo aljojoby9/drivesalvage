@@ -3,6 +3,7 @@
 //! Built for very large volumes: the visible row list is rebuilt only when the view,
 //! filter, search or expanded folders change, and only on-screen rows are laid out.
 
+use super::preview::Preview;
 use crate::app::{App, Step};
 use crate::format;
 use crate::theme::{self, Palette};
@@ -11,8 +12,10 @@ use eframe::egui::{
     self, pos2, text::LayoutJob, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Rect,
     RichText, Sense, Stroke, TextEdit, TextFormat, Ui,
 };
-use salvage_core::{EntryId, EntryState, FileRef, MountedVolume, Session};
+use salvage_core::{carved_name, EntryId, EntryState, FileRef, FsEntry, MountedVolume, Session};
 use std::collections::HashSet;
+use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 enum View {
@@ -39,7 +42,7 @@ struct RowsKey {
 struct Marks {
     version: u64,
     /// Folders that contain a ticked item somewhere below them.
-    partial: HashSet<(usize, EntryId)>,
+    partial: Rc<HashSet<(usize, EntryId)>>,
     files: u64,
     bytes: u64,
 }
@@ -55,6 +58,7 @@ pub struct State {
     rows: Vec<Row>,
     rows_key: Option<RowsKey>,
     marks: Option<Marks>,
+    preview: Option<Preview>,
 }
 
 impl Default for State {
@@ -70,6 +74,7 @@ impl Default for State {
             rows: Vec::new(),
             rows_key: None,
             marks: None,
+            preview: None,
         }
     }
 }
@@ -205,7 +210,7 @@ fn compute_marks(session: &Session, selected: &HashSet<FileRef>, version: u64) -
     }
     Marks {
         version,
-        partial,
+        partial: Rc::new(partial),
         files,
         bytes,
     }
@@ -222,7 +227,12 @@ fn build_rows(session: &Session, key: &RowsKey, expanded: &HashSet<(usize, Entry
             });
             let query = key.search.trim().to_lowercase();
             idx.into_iter()
-                .filter(|&i| query.is_empty() || session.carved()[i].extension.contains(&query))
+                .filter(|&i| {
+                    query.is_empty()
+                        || carved_name(&session.carved()[i])
+                            .to_lowercase()
+                            .contains(&query)
+                })
                 .map(Row::Carved)
                 .collect()
         }
@@ -292,7 +302,7 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
     ui.label(theme::title("Choose files to recover", &p));
     ui.add_space(2.0);
     ui.label(theme::subtitle(
-        "Tick files or whole folders. Deleted files are shown in italics.",
+        "Tick files or whole folders. Click a name to preview a picture. Deleted files are shown in italics.",
         &p,
     ));
     ui.add_space(12.0);
@@ -316,10 +326,32 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
             }
             if ui
                 .button("Select all")
-                .on_hover_text("Tick everything in the list on the left that is open now")
+                .on_hover_text("Tick everything in this list, or only the matches while searching")
                 .clicked()
             {
+                // While searching, "all" means what the search shows.
+                let searching = !st.search.trim().is_empty();
                 match st.view {
+                    View::Volume(v) if searching => {
+                        if let Some(vol) = session.volumes().get(v) {
+                            let shown = st.rows.iter().filter_map(|r| match *r {
+                                Row::Entry { index, .. } => Some(vol.entries().get(index)?),
+                                Row::Carved(_) => None,
+                            });
+                            st.selected.extend(shown.filter(|e| !e.is_dir).map(|e| {
+                                FileRef::Entry {
+                                    volume: v,
+                                    id: e.id,
+                                }
+                            }));
+                        }
+                    }
+                    View::Carved if searching => {
+                        st.selected.extend(st.rows.iter().filter_map(|r| match *r {
+                            Row::Carved(index) => Some(FileRef::Carved { index }),
+                            Row::Entry { .. } => None,
+                        }));
+                    }
                     View::Volume(v) => {
                         if let Some(vol) = session.volumes().get(v) {
                             for &i in vol.children(None) {
@@ -361,6 +393,10 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
     ui.horizontal_top(|ui| {
         ui.allocate_ui_with_layout(vec2(220.0, body_h), Layout::top_down(Align::Min), |ui| {
             sources_list(ui, &p, st, &session);
+            if let Some(preview) = &mut st.preview {
+                ui.add_space(10.0);
+                preview.ui(ui, &p);
+            }
         });
         ui.add_space(10.0);
         ui.allocate_ui_with_layout(
@@ -543,7 +579,50 @@ fn header(ui: &mut Ui, p: &Palette, name: &str) {
     ui.add_space(2.0);
 }
 
-fn table(ui: &mut Ui, p: &Palette, st: &mut State, session: &Session, height: f32) {
+/// How likely a file is to come back whole, in one or two words.
+fn condition(p: &Palette, vol: &MountedVolume, e: &FsEntry) -> (&'static str, Color32) {
+    if e.is_dir {
+        return match e.state {
+            EntryState::Active => ("OK", p.ok),
+            EntryState::Deleted => ("Deleted", p.warn),
+            EntryState::Orphaned => ("Folder lost", p.warn),
+        };
+    }
+    let overwritten = vol.overwritten_bytes(e.id);
+    if overwritten > 0 && overwritten >= e.size {
+        ("Overwritten", p.bad)
+    } else if overwritten > 0 {
+        ("Partly overwritten", p.bad)
+    } else if vol.damaged_bytes(e.id) + vol.missing_bytes(e.id) > 0 {
+        ("Damaged", p.bad)
+    } else if e.location_uncertain {
+        ("Deleted, uncertain", p.warn)
+    } else {
+        match e.state {
+            EntryState::Active => ("OK", p.ok),
+            EntryState::Deleted => ("Deleted", p.warn),
+            EntryState::Orphaned => ("Folder lost", p.warn),
+        }
+    }
+}
+
+/// The clickable area behind a file name, which opens the preview.
+fn name_clicked(ui: &Ui, p: &Palette, rect: Rect, id: egui::Id, active: bool, name: &str) -> bool {
+    let response = ui.interact(rect, id, Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Preview {name}"))
+    });
+    if active {
+        ui.painter().rect_filled(
+            rect.expand2(vec2(4.0, 0.0)),
+            CornerRadius::same(4),
+            p.accent_soft,
+        );
+    }
+    response.clicked()
+}
+
+fn table(ui: &mut Ui, p: &Palette, st: &mut State, session: &Arc<Session>, height: f32) {
     let searching = !st.search.trim().is_empty();
     header(
         ui,
@@ -579,7 +658,9 @@ fn table(ui: &mut Ui, p: &Palette, st: &mut State, session: &Session, height: f3
     let partial = st.marks(session).partial.clone();
     let mut toggle: Option<(Row, bool)> = None;
     let mut expand: Option<(usize, EntryId)> = None;
-    let rows = st.rows.clone();
+    // Taken rather than copied: this runs every frame and the list can be very long.
+    let rows = std::mem::take(&mut st.rows);
+    let mut open: Option<(FileRef, String)> = None;
 
     egui::ScrollArea::vertical()
         .id_salt(("files", format!("{:?}", st.view)))
@@ -595,6 +676,7 @@ fn table(ui: &mut Ui, p: &Palette, st: &mut State, session: &Session, height: f3
                         .rect_filled(rect, CornerRadius::same(4), p.surface_alt);
                 }
                 let cols = columns(rect);
+                let previewed = st.preview.as_ref().map(|v| v.file);
                 match *row {
                     Row::Entry { index, depth } => {
                         let View::Volume(v) = st.view else { continue };
@@ -636,6 +718,17 @@ fn table(ui: &mut Ui, p: &Palette, st: &mut State, session: &Session, height: f3
                                 expand = Some((v, e.id));
                             }
                         }
+                        if !e.is_dir {
+                            let file = FileRef::Entry {
+                                volume: v,
+                                id: e.id,
+                            };
+                            let id = ui.scope_id().with(("open", v, index));
+                            if name_clicked(ui, p, label_rect, id, previewed == Some(file), &e.name)
+                            {
+                                open = Some((file, e.name.clone()));
+                            }
+                        }
                         let shown = if searching {
                             vol.path_of(e.id)
                         } else {
@@ -669,13 +762,7 @@ fn table(ui: &mut Ui, p: &Palette, st: &mut State, session: &Session, height: f3
                                 Align2::LEFT_CENTER,
                             );
                         }
-                        let damaged = !e.is_dir && vol.damaged_bytes(e.id) > 0;
-                        let (cond, color) = match (e.state, damaged) {
-                            (_, true) => ("Damaged", p.bad),
-                            (EntryState::Deleted, false) => ("Deleted", p.warn),
-                            (EntryState::Orphaned, false) => ("Folder lost", p.warn),
-                            (EntryState::Active, false) => ("OK", p.ok),
-                        };
+                        let (cond, color) = condition(p, vol, e);
                         text_at(ui, cols.cond, cond, color, Align2::LEFT_CENTER);
                     }
                     Row::Carved(i) => {
@@ -683,12 +770,26 @@ fn table(ui: &mut Ui, p: &Palette, st: &mut State, session: &Session, height: f3
                             continue;
                         };
                         let checked = st.selected.contains(&FileRef::Carved { index: i });
-                        let name = format!("{ext}_{:012X}.{ext}", c.offset, ext = c.extension);
+                        let name = carved_name(c);
                         let id = ui.scope_id().with(("tick-carved", i));
                         if tick_box(ui, p, cols.check, id, checked, false, &name) {
                             toggle = Some((*row, !checked));
                         }
+                        let file = FileRef::Carved { index: i };
+                        let id = ui.scope_id().with(("open-carved", i));
+                        if name_clicked(ui, p, cols.name, id, previewed == Some(file), &name) {
+                            open = Some((file, name.clone()));
+                        }
                         text_at(ui, cols.name, &name, p.text, Align2::LEFT_CENTER);
+                        if let Some(t) = c.taken {
+                            text_at(
+                                ui,
+                                cols.date,
+                                &format::date_time(t),
+                                p.muted,
+                                Align2::LEFT_CENTER,
+                            );
+                        }
                         text_at(
                             ui,
                             cols.size,
@@ -709,6 +810,10 @@ fn table(ui: &mut Ui, p: &Palette, st: &mut State, session: &Session, height: f3
             }
         });
 
+    st.rows = rows;
+    if let Some((file, name)) = open {
+        st.preview = Some(Preview::open(ui.ctx(), session.clone(), file, &name));
+    }
     if let Some((v, id)) = expand {
         if !st.expanded.remove(&(v, id)) {
             st.expanded.insert((v, id));

@@ -1,8 +1,51 @@
 use super::reader::Reader;
 use super::{Found, Memo};
 
-const MAX_EOCD_CANDIDATES: u32 = 8;
+/// An archive of archives holds one end record per member before its own.
+const MAX_EOCD_CANDIDATES: u32 = 64;
 const MAX_CENTRAL_ENTRIES: u32 = 50_000;
+
+/// Remembers where end-of-archive records are, so that a long run of archive members
+/// without one cannot make the scan search the same gigabytes again and again.
+#[derive(Default)]
+pub(crate) struct EndIndex {
+    /// Every record starting in `[from, to)` is in `ends`.
+    from: u64,
+    to: u64,
+    ends: Vec<u64>,
+}
+
+impl EndIndex {
+    /// First end record at or after `at` that starts before `limit`.
+    fn next(&mut self, r: &mut Reader, at: u64, limit: u64) -> Option<u64> {
+        if at < self.from || at > self.to {
+            self.from = at;
+            self.to = at;
+            self.ends.clear();
+        }
+        let i = self.ends.partition_point(|&e| e < at);
+        if let Some(&e) = self.ends.get(i) {
+            return (e < limit).then_some(e);
+        }
+        if self.to >= limit {
+            return None;
+        }
+        match r.find(self.to, limit, b"PK\x05\x06") {
+            Some(p) => {
+                self.ends.push(p);
+                self.to = p + 1;
+                Some(p)
+            }
+            None => {
+                if !r.cancelled() && r.error.is_none() {
+                    // A record could still straddle the limit.
+                    self.to = self.to.max(limit.saturating_sub(3));
+                }
+                None
+            }
+        }
+    }
+}
 
 fn valid_method(m: u16) -> bool {
     matches!(m, 0..=6 | 8 | 9 | 10 | 12 | 14 | 18 | 19 | 20 | 93..=99)
@@ -21,18 +64,10 @@ pub(super) fn validate(r: &mut Reader, memo: &mut Memo, off: u64, limit: u64) ->
     if name.iter().any(|&b| b < 0x20) {
         return None;
     }
-    if off < memo.zip_no_end_until {
-        return None;
-    }
 
     let mut from = off + 30 + name_len;
     for _ in 0..MAX_EOCD_CANDIDATES {
-        let Some(p) = r.find(from, end, b"PK\x05\x06") else {
-            if !r.cancelled() && r.error.is_none() {
-                memo.zip_no_end_until = end;
-            }
-            return None;
-        };
+        let p = memo.zip_ends.next(r, from, end)?;
         if let Some(found) = check_eocd(r, off, p, end) {
             return Some(found);
         }

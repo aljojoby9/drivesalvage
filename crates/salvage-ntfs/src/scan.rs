@@ -242,6 +242,7 @@ fn push_built(out: &mut Vec<Built>, f: Facts, volume_len: u64, cs: u64, c: &mut 
                 EntryState::Deleted
             },
             extents,
+            location_uncertain: false,
         },
         content,
         in_use,

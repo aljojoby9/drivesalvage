@@ -6,7 +6,7 @@ mod report;
 use crate::session::{FileRef, MountedVolume, Session};
 use crate::Result;
 use naming::{sanitize_component, utc_timestamp, UniquePaths};
-use salvage_io::model::DeviceInfo;
+use salvage_io::model::{CarvedFile, DeviceInfo};
 use salvage_io::{BlockSource, CancelToken, EntryId, EntryState, SalvageError};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -14,6 +14,8 @@ use std::collections::HashSet;
 use std::fs::{self, File, FileTimes};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, sync_channel};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Machine-readable report written into every recovery folder.
@@ -37,10 +39,48 @@ impl Default for RecoverOptions {
 pub enum FileStatus {
     /// Every byte was read from healthy sectors and verified after writing.
     Intact,
-    /// Recovered, but `bad_bytes` of it came from unreadable sectors (zero-filled).
-    Damaged { bad_bytes: u64 },
+    /// Recovered, but parts of it are not the original data.
+    Damaged {
+        /// On unreadable sectors; filled with zeros.
+        unreadable: u64,
+        /// In space that other files have used since this one was deleted.
+        overwritten: u64,
+        /// The filesystem lost track of where these were; filled with zeros.
+        missing: u64,
+    },
+    /// Every byte was read, but the filesystem did not say for certain where the file was,
+    /// so its content has to be checked by opening it.
+    Unconfirmed,
     /// Could not be recovered.
     Failed { reason: String },
+}
+
+impl FileStatus {
+    /// What is wrong with the file, in words. Empty for intact files. `size` formats bytes.
+    pub fn problem(&self, size: impl Fn(u64) -> String) -> String {
+        match self {
+            FileStatus::Intact => String::new(),
+            FileStatus::Damaged {
+                unreadable,
+                overwritten,
+                missing,
+            } => [
+                (*unreadable, "unreadable"),
+                (*overwritten, "overwritten by newer files"),
+                (*missing, "no longer locatable"),
+            ]
+            .iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, what)| format!("{} {what}", size(*n)))
+            .collect::<Vec<_>>()
+            .join(", "),
+            FileStatus::Unconfirmed => {
+                "its exact place on the drive was erased when it was deleted; open it to check"
+                    .into()
+            }
+            FileStatus::Failed { reason } => reason.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -70,6 +110,7 @@ pub struct RecoveryReport {
     pub dest_dir: PathBuf,
     pub files: Vec<RecoveredFile>,
     pub intact: u64,
+    /// Damaged or unconfirmed: recovered, but worth a look.
     pub damaged: u64,
     pub failed: u64,
     pub bytes_written: u64,
@@ -89,6 +130,8 @@ const ORPHANED_DIR: &str = "Orphaned files";
 const CARVED_DIR: &str = "Found by deep scan";
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const IO_BUF: usize = 1 << 20;
+/// More parallel flushes than this do not help and would thrash a hard disk.
+const MAX_FINISHERS: usize = 8;
 
 enum JobKind {
     Dir,
@@ -122,7 +165,6 @@ pub(crate) fn run(
 
     let run_dir = create_run_dir(dest)?;
     let mut state = RunState {
-        files: Vec::with_capacity(jobs.len()),
         prog: RecoveryProgress {
             files_total: jobs
                 .iter()
@@ -135,53 +177,106 @@ pub(crate) fn run(
     };
     progress(&state.prog);
 
-    let mut aborted_reason = None;
-    for job in &jobs {
-        if cancel.is_cancelled() {
-            aborted_reason = Some("Cancelled by user".to_string());
-            break;
-        }
-        let target = run_dir.join(&job.rel_path);
-        if let JobKind::Dir = job.kind {
-            if let Err(e) = fs::create_dir_all(&target) {
-                log::warn!("cannot create folder {}: {e}", target.display());
-            }
-            continue;
-        }
-        state.prog.current = job.source.clone();
-        state.emit(progress, true);
+    // One thread reads the source in order, which is all a struggling drive can take, while
+    // others flush and re-check finished files. Waiting for each flush in turn would take
+    // most of the time when there are many small files.
+    let workers = std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .clamp(2, MAX_FINISHERS);
+    let (job_tx, job_rx) = sync_channel::<Written>(workers * 2);
+    let job_rx = Mutex::new(job_rx);
+    let (done_tx, done_rx) = channel::<(usize, std::result::Result<RecoveredFile, Failure>)>();
+    let mut results: Vec<(usize, RecoveredFile)> = Vec::with_capacity(jobs.len());
+    let mut aborted_reason: Option<String> = None;
 
-        match recover_one(session, job, &target, &mut state, progress, cancel) {
-            Ok(file) => state.files.push(file),
-            Err(Failure::Cancelled) => {
-                aborted_reason = Some("Cancelled by user".to_string());
-                break;
-            }
-            Err(Failure::DestinationFull(msg)) => {
-                state.files.push(failed(job, msg.clone()));
-                aborted_reason = Some(format!("Destination ran out of space: {msg}"));
-                break;
-            }
-            Err(Failure::File(msg)) => state.files.push(failed(job, msg)),
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let done_tx = done_tx.clone();
+            let job_rx = &job_rx;
+            scope.spawn(move || loop {
+                let next = job_rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                let Ok(written) = next else { break };
+                let index = written.index;
+                if done_tx.send((index, finish_file(written))).is_err() {
+                    break;
+                }
+            });
         }
-        state.prog.files_done += 1;
-        state.emit(progress, true);
-    }
+        drop(done_tx);
+
+        let mut settle = |index: usize,
+                          outcome: std::result::Result<RecoveredFile, Failure>,
+                          state: &mut RunState,
+                          aborted: &mut Option<String>| {
+            let file = match outcome {
+                Ok(file) => file,
+                Err(Failure::File(msg)) => failed(&jobs[index], msg),
+                Err(Failure::DestinationFull(msg)) => {
+                    aborted.get_or_insert(format!("Destination ran out of space: {msg}"));
+                    failed(&jobs[index], msg)
+                }
+                Err(Failure::SourceLost) => {
+                    aborted.get_or_insert(SalvageError::Disconnected.to_string());
+                    failed(&jobs[index], SalvageError::Disconnected.to_string())
+                }
+                Err(Failure::Cancelled) => {
+                    aborted.get_or_insert("Cancelled by user".to_string());
+                    return;
+                }
+            };
+            state.prog.files_done += 1;
+            results.push((index, file));
+        };
+
+        for (index, job) in jobs.iter().enumerate() {
+            if cancel.is_cancelled() {
+                aborted_reason.get_or_insert("Cancelled by user".to_string());
+            }
+            if aborted_reason.is_some() {
+                break;
+            }
+            let target = run_dir.join(&job.rel_path);
+            if let JobKind::Dir = job.kind {
+                if let Err(e) = fs::create_dir_all(&target) {
+                    log::warn!("cannot create folder {}: {e}", target.display());
+                }
+                continue;
+            }
+            state.prog.current = job.source.clone();
+            state.emit(progress, false);
+            match write_file(session, index, job, &target, &mut state, progress, cancel) {
+                Ok(written) => {
+                    // The workers outlive this loop, so the channel cannot be closed here.
+                    let _ = job_tx.send(written);
+                }
+                Err(e) => settle(index, Err(e), &mut state, &mut aborted_reason),
+            }
+            while let Ok((index, outcome)) = done_rx.try_recv() {
+                settle(index, outcome, &mut state, &mut aborted_reason);
+            }
+        }
+        drop(job_tx);
+        for (index, outcome) in done_rx.iter() {
+            settle(index, outcome, &mut state, &mut aborted_reason);
+            state.emit(progress, false);
+        }
+    });
+    results.sort_by_key(|(index, _)| *index);
+    let files: Vec<RecoveredFile> = results.into_iter().map(|(_, f)| f).collect();
+    state.emit(progress, true);
 
     let completed = aborted_reason.is_none();
-    let count =
-        |f: fn(&FileStatus) -> bool| state.files.iter().filter(|r| f(&r.status)).count() as u64;
+    let count = |f: fn(&FileStatus) -> bool| files.iter().filter(|r| f(&r.status)).count() as u64;
     let mut report = RecoveryReport {
         intact: count(|s| matches!(s, FileStatus::Intact)),
-        damaged: count(|s| matches!(s, FileStatus::Damaged { .. })),
+        damaged: count(|s| matches!(s, FileStatus::Damaged { .. } | FileStatus::Unconfirmed)),
         failed: count(|s| matches!(s, FileStatus::Failed { .. })),
-        bytes_written: state
-            .files
+        bytes_written: files
             .iter()
             .filter(|f| !matches!(f.status, FileStatus::Failed { .. }))
             .map(|f| f.size)
             .sum(),
-        files: state.files,
+        files,
         report_csv: run_dir.join("DriveSalvage report.csv"),
         report_html: run_dir.join("DriveSalvage report.html"),
         dest_dir: run_dir,
@@ -194,7 +289,6 @@ pub(crate) fn run(
 }
 
 struct RunState {
-    files: Vec<RecoveredFile>,
     prog: RecoveryProgress,
     last_emit: Instant,
 }
@@ -211,6 +305,7 @@ impl RunState {
 enum Failure {
     Cancelled,
     DestinationFull(String),
+    SourceLost,
     File(String),
 }
 
@@ -225,14 +320,25 @@ fn failed(job: &Job, reason: String) -> RecoveredFile {
     }
 }
 
-fn recover_one(
+/// A file whose bytes are written but not yet flushed and verified.
+struct Written {
+    index: usize,
+    file: File,
+    target: PathBuf,
+    hash: String,
+    modified: Option<i64>,
+    result: RecoveredFile,
+}
+
+fn write_file(
     session: &Session,
+    index: usize,
     job: &Job,
     target: &Path,
     state: &mut RunState,
     progress: &mut dyn FnMut(&RecoveryProgress),
     cancel: &CancelToken,
-) -> std::result::Result<RecoveredFile, Failure> {
+) -> std::result::Result<Written, Failure> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|e| dest_failure(&e, parent))?;
     }
@@ -279,44 +385,82 @@ fn recover_one(
     let outcome = match (read_result, dest_error) {
         (_, Some(e)) => Err(dest_failure(&e, target)),
         (Err(SalvageError::Cancelled), _) => Err(Failure::Cancelled),
+        (Err(_), _) if session.check_connected().is_err() => Err(Failure::SourceLost),
         (Err(e), _) => Err(Failure::File(e.to_string())),
-        (Ok(()), None) => finish
-            .map_err(|e| dest_failure(&e, target))
-            .and_then(|file| set_mtime(&file, job.modified).map_err(|e| dest_failure(&e, target))),
+        (Ok(()), None) => finish.map_err(|e| dest_failure(&e, target)),
     };
-    if let Err(f) = outcome {
-        remove_partial(target);
-        return Err(f);
-    }
+    let file = match outcome {
+        Ok(file) => file,
+        Err(f) => {
+            remove_partial(target);
+            return Err(f);
+        }
+    };
+    Ok(Written {
+        index,
+        file,
+        target: target.to_path_buf(),
+        modified: job.modified,
+        result: RecoveredFile {
+            source: job.source.clone(),
+            dest: Some(target.to_path_buf()),
+            size: written,
+            sha256: Some(hash.clone()),
+            state: job.state,
+            status: status_of(session, &job.kind),
+        },
+        hash,
+    })
+}
 
-    let on_disk = hash_file(target).map_err(|e| dest_failure(&e, target))?;
-    if on_disk != hash {
-        remove_partial(target);
-        return Err(Failure::File(
-            "verification failed: the copy on the destination differs from what was read".into(),
-        ));
-    }
-
-    let bad_bytes = match job.kind {
-        JobKind::File { volume, id } => session.volumes[volume].damaged_bytes(id),
+fn status_of(session: &Session, kind: &JobKind) -> FileStatus {
+    let (unreadable, overwritten, missing, uncertain) = match *kind {
+        JobKind::File { volume, id } => {
+            let v = &session.volumes[volume];
+            (
+                v.damaged_bytes(id),
+                v.overwritten_bytes(id),
+                v.missing_bytes(id),
+                v.entry(id).is_some_and(|e| e.location_uncertain),
+            )
+        }
         JobKind::Carved { index } => {
             let c = &session.carved()[index];
-            session.bad_map().bad_bytes_in(c.offset, c.len)
+            (session.bad_map().bad_bytes_in(c.offset, c.len), 0, 0, false)
         }
-        JobKind::Dir => 0,
+        JobKind::Dir => (0, 0, 0, false),
     };
-    Ok(RecoveredFile {
-        source: job.source.clone(),
-        dest: Some(target.to_path_buf()),
-        size: written,
-        sha256: Some(hash),
-        state: job.state,
-        status: if bad_bytes > 0 {
-            FileStatus::Damaged { bad_bytes }
-        } else {
-            FileStatus::Intact
-        },
-    })
+    if unreadable + overwritten + missing > 0 {
+        FileStatus::Damaged {
+            unreadable,
+            overwritten,
+            missing,
+        }
+    } else if uncertain {
+        FileStatus::Unconfirmed
+    } else {
+        FileStatus::Intact
+    }
+}
+
+/// Makes a written file durable and proves that the copy holds what was read.
+fn finish_file(w: Written) -> std::result::Result<RecoveredFile, Failure> {
+    let target = &w.target;
+    let on_disk = set_mtime(&w.file, w.modified)
+        .and_then(|()| w.file.sync_all())
+        .and_then(|()| {
+            drop(w.file);
+            hash_file(target)
+        });
+    let failure = match on_disk {
+        Ok(h) if h == w.hash => return Ok(w.result),
+        Ok(_) => Failure::File(
+            "verification failed: the copy on the destination differs from what was read".into(),
+        ),
+        Err(e) => dest_failure(&e, target),
+    };
+    remove_partial(target);
+    Err(failure)
 }
 
 fn dest_failure(e: &io::Error, path: &Path) -> Failure {
@@ -348,7 +492,7 @@ fn set_mtime(file: &File, modified: Option<i64>) -> io::Result<()> {
     file.set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(secs)))
 }
 
-fn copy_range(
+pub(crate) fn copy_range(
     src: &dyn BlockSource,
     offset: u64,
     len: u64,
@@ -398,14 +542,7 @@ struct VerifyingWriter<'a> {
 impl VerifyingWriter<'_> {
     fn finish(self) -> (u64, String, Option<io::Error>, io::Result<File>) {
         let hash = hex::encode(self.hasher.finalize());
-        let file = self
-            .inner
-            .into_inner()
-            .map_err(|e| e.into_error())
-            .and_then(|f| {
-                f.sync_all()?;
-                Ok(f)
-            });
+        let file = self.inner.into_inner().map_err(|e| e.into_error());
         (self.written, hash, self.dest_error, file)
     }
 }
@@ -534,19 +671,34 @@ fn plan(session: &Session, selection: &[FileRef], opts: &RecoverOptions) -> Resu
                 let ext = sanitize_component(&c.extension);
                 let rel = PathBuf::from(CARVED_DIR)
                     .join(&ext)
-                    .join(format!("{ext}_{:012X}.{ext}", c.offset));
+                    .join(sanitize_component(&carved_name(c)));
                 jobs.push(Job {
                     kind: JobKind::Carved { index },
                     source: format!("Deep scan: {} at byte {}", c.extension, c.offset),
                     rel_path: paths.claim(rel),
                     size: c.len,
                     state: None,
-                    modified: None,
+                    modified: c.taken,
                 });
             }
         }
     }
     Ok(jobs)
+}
+
+/// Name given to a file found by content: the date it was taken, when known, so photos sort
+/// into order, then its position on the drive, which is unique.
+pub fn carved_name(c: &CarvedFile) -> String {
+    let ext = &c.extension;
+    match c.taken {
+        // Cameras record local time, so the "UTC" the timestamp ends in would mislead.
+        Some(t) => format!(
+            "{} {ext}_{:012X}.{ext}",
+            utc_timestamp(t.max(0) as u64).trim_end_matches(" UTC"),
+            c.offset
+        ),
+        None => format!("{ext}_{:012X}.{ext}", c.offset),
+    }
 }
 
 fn entry_rel_path(vol: &MountedVolume, id: EntryId, opts: &RecoverOptions) -> PathBuf {

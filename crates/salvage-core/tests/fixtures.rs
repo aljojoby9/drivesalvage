@@ -165,7 +165,13 @@ fn check_image(image_path: &Path, m: &Manifest) -> Outcome {
                 .then(|| deleted_match(&by_source, vname, &f.path))
                 .flatten()
         });
-        let ok = matches!(got, Some((h, FileStatus::Intact)) if h == f.sha256);
+        // A deleted file with no recognisable content can be right without the tool being
+        // able to prove it; the bytes must match either way.
+        let ok = got.is_some_and(|(h, status)| {
+            h == f.sha256
+                && (*status == FileStatus::Intact
+                    || (f.deleted && *status == FileStatus::Unconfirmed))
+        });
         match f.expect.as_str() {
             "exact" => {
                 out.exact_total += 1;
@@ -283,53 +289,65 @@ fn recovers_every_fixture_image() {
 
 /// Hostile-input soak: random sectors of real images are overwritten with garbage and the
 /// whole pipeline must still finish (with whatever it can recover) without panicking.
+/// One test per filesystem so that they run side by side.
 #[test]
-fn survives_randomly_corrupted_images() {
-    const ROUNDS: u64 = 40;
-    let dir = fixture_dir();
-    let work = tempfile::tempdir().expect("tempdir");
-    for base in [
-        "fat32_mbr.img",
-        "exfat_mbr.img",
-        "ntfs_mbr.img",
-        "fat12_floppy.img",
-    ] {
-        let clean = std::fs::read(dir.join(base)).expect("fixture image");
-        for round in 0..ROUNDS {
-            let mut rng = XorShift(0x9E37_79B9_7F4A_7C15 ^ ((round + 1) * 0x1000_0001));
-            let mut img = clean.clone();
-            // Most damage goes where the metadata lives: the first 4 MiB.
-            let hot = img.len().min(4 << 20);
-            for _ in 0..1 + rng.next() % 24 {
-                let sector = (rng.next() as usize % (hot / 512)) * 512;
-                let end = (sector + 512).min(img.len());
-                for b in &mut img[sector..end] {
-                    *b = rng.next() as u8;
-                }
-            }
-            if round % 10 == 9 {
-                img.truncate(rng.next() as usize % img.len());
-            }
-            let path = work.path().join(format!("{base}.{round}"));
-            std::fs::write(&path, &img).expect("write corrupted copy");
+fn survives_random_corruption_fat32() {
+    soak("fat32_mbr.img");
+}
 
-            let mut session = Session::open_image(&path, None).expect("open");
-            let opts = ScanOptions {
-                carve: round % 8 == 0,
-                ..Default::default()
-            };
-            if session
-                .scan(&opts, &mut |_| {}, &CancelToken::new())
-                .is_ok()
-            {
-                let (report, _dest) = recover_everything(&session);
-                assert!(
-                    report.completed,
-                    "{base} round {round}: recovery stopped early"
-                );
+#[test]
+fn survives_random_corruption_exfat() {
+    soak("exfat_mbr.img");
+}
+
+#[test]
+fn survives_random_corruption_ntfs() {
+    soak("ntfs_mbr.img");
+}
+
+#[test]
+fn survives_random_corruption_fat12() {
+    soak("fat12_floppy.img");
+}
+
+fn soak(base: &str) {
+    const ROUNDS: u64 = 40;
+    let work = tempfile::tempdir().expect("tempdir");
+    let clean = std::fs::read(fixture_dir().join(base)).expect("fixture image");
+    for round in 0..ROUNDS {
+        let mut rng = XorShift(0x9E37_79B9_7F4A_7C15 ^ ((round + 1) * 0x1000_0001));
+        let mut img = clean.clone();
+        // Most damage goes where the metadata lives: the first 4 MiB.
+        let hot = img.len().min(4 << 20);
+        for _ in 0..1 + rng.next() % 24 {
+            let sector = (rng.next() as usize % (hot / 512)) * 512;
+            let end = (sector + 512).min(img.len());
+            for b in &mut img[sector..end] {
+                *b = rng.next() as u8;
             }
-            std::fs::remove_file(&path).expect("cleanup");
         }
+        if round % 10 == 9 {
+            img.truncate(rng.next() as usize % img.len());
+        }
+        let path = work.path().join(format!("{base}.{round}"));
+        std::fs::write(&path, &img).expect("write corrupted copy");
+
+        let mut session = Session::open_image(&path, None).expect("open");
+        let opts = ScanOptions {
+            carve: round % 8 == 0,
+            ..Default::default()
+        };
+        if session
+            .scan(&opts, &mut |_| {}, &CancelToken::new())
+            .is_ok()
+        {
+            let (report, _dest) = recover_everything(&session);
+            assert!(
+                report.completed,
+                "{base} round {round}: recovery stopped early"
+            );
+        }
+        std::fs::remove_file(&path).expect("cleanup");
     }
 }
 

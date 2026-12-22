@@ -108,6 +108,7 @@ pub struct App {
     log_path: Option<PathBuf>,
     close: CloseState,
     allow_close: bool,
+    keep_awake: crate::platform::KeepAwake,
 }
 
 impl App {
@@ -131,6 +132,7 @@ impl App {
             log_path,
             close: CloseState::Running,
             allow_close: false,
+            keep_awake: Default::default(),
         };
         source::refresh(&mut app);
         app
@@ -283,6 +285,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.poll_tasks();
         self.handle_close_request(&ctx);
+        self.keep_awake.set(self.busy());
         if self.busy() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }

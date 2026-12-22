@@ -13,15 +13,19 @@ use eframe::egui::{
 use salvage_core::DeviceInfo;
 use std::time::{Duration, Instant};
 
-/// How often the drive list is re-read while the Source step is open, so a drive
-/// plugged in after launch shows up without pressing Refresh.
+/// How often to check for connected or removed drives while the Source step is open, so a
+/// drive plugged in after launch shows up without pressing Refresh.
 const WATCH_INTERVAL: Duration = Duration::from_secs(2);
+
+/// What a listing found: the state of the hardware it describes, and the drives unless
+/// nothing had changed since the previous listing.
+type Listing = (u64, Option<Vec<DeviceInfo>>);
 
 #[derive(Default)]
 enum DeviceList {
     #[default]
     NotLoaded,
-    Loading(Task<(), Vec<DeviceInfo>>),
+    Loading(Task<(), Listing>),
     Loaded(Vec<DeviceInfo>),
     Failed(UserError),
 }
@@ -32,8 +36,9 @@ pub struct State {
     selected: Option<String>,
     raw_access: bool,
     picker: Option<Picker>,
-    /// Background re-read of the drive list; never replaces the table with a spinner.
-    watch: Option<Task<(), Vec<DeviceInfo>>>,
+    /// Background check for changes; never replaces the table with a spinner.
+    watch: Option<Task<(), Listing>>,
+    signature: Option<u64>,
     next_watch: Option<Instant>,
     /// Drive IDs from the previous listing; `None` until the first listing arrives.
     known_ids: Option<Vec<String>>,
@@ -42,6 +47,13 @@ pub struct State {
 }
 
 impl State {
+    fn receive(&mut self, (signature, devices): Listing) {
+        self.signature = Some(signature);
+        if let Some(devices) = devices {
+            self.apply(devices);
+        }
+    }
+
     fn apply(&mut self, mut devices: Vec<DeviceInfo>) {
         sort_devices(&mut devices);
         if let Some(known) = &self.known_ids {
@@ -79,8 +91,17 @@ fn display_name(device: &DeviceInfo) -> &str {
     }
 }
 
-fn list_devices_task(ctx: &egui::Context, name: &str) -> Task<(), Vec<DeviceInfo>> {
-    Task::spawn(ctx, name, |_, _| salvage_core::list_devices())
+/// Listing drives takes seconds of work on Windows, so it is skipped while the hardware
+/// still looks the way it did at the `known` signature.
+fn list_devices_task(ctx: &egui::Context, name: &str, known: Option<u64>) -> Task<(), Listing> {
+    Task::spawn(ctx, name, move |_, _| {
+        // Taken first: a drive that arrives during the listing then triggers another one.
+        let signature = salvage_core::device_signature();
+        if known == Some(signature) {
+            return Ok((signature, None));
+        }
+        Ok((signature, Some(salvage_core::list_devices()?)))
+    })
 }
 
 /// Removable drives first, the system disk last.
@@ -93,17 +114,17 @@ fn sort_devices(devices: &mut [DeviceInfo]) {
 pub fn refresh(app: &mut App) {
     app.source_ui.raw_access = salvage_core::has_raw_access();
     app.source_ui.watch = None;
-    app.source_ui.devices = DeviceList::Loading(list_devices_task(&app.ctx, "list-devices"));
+    app.source_ui.devices = DeviceList::Loading(list_devices_task(&app.ctx, "list-devices", None));
 }
 
-/// Re-reads the drive list in the background while the Source step is showing.
+/// Looks for newly connected drives in the background while the Source step is showing.
 fn watch_for_drives(app: &mut App) {
     let state = &mut app.source_ui;
     if let Some(task) = &mut state.watch {
         if let Some(result) = task.poll(|_| {}) {
             state.watch = None;
             match result {
-                Ok(devices) => state.apply(devices),
+                Ok(listing) => state.receive(listing),
                 Err(e) => log::warn!("background drive listing failed: {e:?}"),
             }
         }
@@ -115,7 +136,11 @@ fn watch_for_drives(app: &mut App) {
     let now = Instant::now();
     let due = *state.next_watch.get_or_insert(now + WATCH_INTERVAL);
     if state.watch.is_none() && now >= due {
-        state.watch = Some(list_devices_task(&app.ctx, "watch-devices"));
+        state.watch = Some(list_devices_task(
+            &app.ctx,
+            "watch-devices",
+            state.signature,
+        ));
         state.next_watch = Some(now + WATCH_INTERVAL);
     }
     app.ctx.request_repaint_after(
@@ -129,7 +154,7 @@ pub fn poll(app: &mut App) {
     if let DeviceList::Loading(task) = &mut state.devices {
         if let Some(result) = task.poll(|_| {}) {
             match result {
-                Ok(devices) => state.apply(devices),
+                Ok(listing) => state.receive(listing),
                 Err(crate::tasks::JobError::Failed(e)) => {
                     state.devices =
                         DeviceList::Failed(UserError::from_salvage("Looking for drives", &e));

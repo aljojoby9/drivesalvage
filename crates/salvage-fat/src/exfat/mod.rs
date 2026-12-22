@@ -5,7 +5,7 @@ mod dir;
 
 use crate::dirimage::DirImage;
 use crate::flat::{EntryList, FlatFs};
-use crate::table::{contiguous_run, rank_copies, Chains, Geometry, Run, Table, Width};
+use crate::table::{deleted_runs, rank_copies, Chains, Geometry, Run, Table, Width};
 use crate::util::{read_vec, Notes};
 use boot::{read_region, Boot};
 use dir::{parse_dir, RawSet, SystemEntry};
@@ -335,7 +335,7 @@ impl Builder<'_> {
             return Vec::new();
         }
         if deleted || no_fat_chain {
-            let (runs, short) = contiguous_run(first, needed, self.geom.max_cluster);
+            let (runs, short) = deleted_runs(None, first, needed, self.geom.max_cluster);
             if short {
                 self.notes
                     .count("contiguous data runs past the last cluster", || {
@@ -459,6 +459,7 @@ impl Builder<'_> {
                     EntryState::Active
                 },
                 extents,
+                location_uncertain: false,
             },
             read_limit,
         );

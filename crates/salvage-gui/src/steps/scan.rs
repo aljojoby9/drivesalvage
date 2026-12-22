@@ -10,6 +10,7 @@ use eframe::egui::{self, Align, Layout, RichText, Ui};
 use salvage_core::{EntryState, SalvageError, ScanOptions, ScanPhase, ScanUpdate, Session};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct State {
@@ -19,9 +20,34 @@ pub struct State {
     last: Option<ScanUpdate>,
     finished: bool,
     stopped_early: bool,
+    /// When and where the current phase started, for the time estimate.
+    pace: Option<(ScanPhase, Instant, u64)>,
 }
 
+/// Rates from the first moments of a scan are mostly noise.
+const MIN_PACE: Duration = Duration::from_secs(3);
+
 impl State {
+    fn track_pace(&mut self, update: &ScanUpdate) {
+        let position = update.progress.map_or(0, |p| p.position);
+        if self.pace.is_none_or(|(phase, ..)| phase != update.phase) {
+            self.pace = Some((update.phase, Instant::now(), position));
+        }
+    }
+
+    /// Reading speed and time left, once there is enough to go on.
+    fn estimate(&self) -> Option<String> {
+        let now = self.last.as_ref()?.progress?;
+        let (_, since, from) = self.pace?;
+        let elapsed = since.elapsed();
+        if elapsed < MIN_PACE {
+            return None;
+        }
+        let rate = now.position.saturating_sub(from) as f64 / elapsed.as_secs_f64();
+        let left = format::eta(now.total.saturating_sub(now.position), rate)?;
+        Some(format!("{}, about {left} left", format::speed(rate)))
+    }
+
     pub fn running(&self) -> bool {
         self.task.is_some()
     }
@@ -39,8 +65,9 @@ pub fn poll(app: &mut App) {
     };
     let mut latest = None;
     let Some(result) = task.poll(|u| latest = Some(u)) else {
-        if latest.is_some() {
-            app.scan.last = latest;
+        if let Some(update) = latest {
+            app.scan.track_pace(&update);
+            app.scan.last = Some(update);
         }
         return;
     };
@@ -85,12 +112,14 @@ fn start(app: &mut App) {
         carve: app.scan.deep,
         detect: salvage_core::DetectOptions {
             deep: app.scan.deep,
+            ..Default::default()
         },
         ..Default::default()
     };
     app.scan.finished = false;
     app.scan.stopped_early = false;
     app.scan.last = None;
+    app.scan.pace = None;
     app.scan.task = Some(Task::spawn(&app.ctx, "scan", move |rep, cancel| {
         let err = session
             .scan(&opts, &mut |u| rep.progress(u.clone()), cancel)
@@ -141,6 +170,9 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
                         ),
                         &p,
                     ));
+                    if let Some(text) = app.scan.estimate() {
+                        ui.label(theme::muted(text, &p));
+                    }
                 }
                 _ => progress::indeterminate(ui),
             }
@@ -264,6 +296,16 @@ fn results(app: &mut App, ui: &mut Ui, p: &Palette, session: &Session) -> bool {
                 .map(|(ext, (n, _))| format!("{} {ext}", format::count(*n)))
                 .collect();
             widgets::wrapped(ui, summary.join(", "));
+            if session.duplicates_hidden() > 0 {
+                ui.add_space(4.0);
+                ui.label(theme::muted(
+                    format!(
+                        "{} more were left out because they are listed above with their names.",
+                        format::count(session.duplicates_hidden() as u64)
+                    ),
+                    p,
+                ));
+            }
         });
         ui.add_space(10.0);
     }

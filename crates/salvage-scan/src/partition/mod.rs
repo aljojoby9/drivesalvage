@@ -6,7 +6,9 @@ mod mbr;
 
 use crate::probe::{parse_boot, BootInfo};
 use crate::progress::Throttle;
-use salvage_io::model::{DetectOptions, DetectedVolume, ScanProgress, VolumeOrigin};
+use salvage_io::model::{
+    CarveOptions, CarvedFile, DetectOptions, DetectedVolume, ScanProgress, VolumeOrigin,
+};
 use salvage_io::{BlockSource, CancelToken, FsKind, Result, SalvageError};
 
 /// A partition-table entry before filesystem probing.
@@ -41,7 +43,7 @@ pub fn detect_volumes(
         found: volumes.len() as u64,
     });
 
-    if opts.deep || volumes.is_empty() {
+    if opts.deep || (volumes.is_empty() && !opts.tables_only) {
         let found = deep::scan(src, &volumes, progress, &mut throttle, cancel)?;
         volumes.extend(found);
     }
@@ -52,6 +54,30 @@ pub fn detect_volumes(
         found: volumes.len() as u64,
     });
     Ok(volumes)
+}
+
+/// Searches the whole surface once for both files (by content) and lost partitions.
+///
+/// Returns the partitions not already in `known`, including those seen before an error or
+/// cancellation, together with how the scan ended.
+pub fn deep_scan(
+    src: &dyn BlockSource,
+    known: &[DetectedVolume],
+    opts: &CarveOptions,
+    progress: &mut dyn FnMut(&ScanProgress),
+    on_found: &mut dyn FnMut(&CarvedFile),
+    cancel: &CancelToken,
+) -> (Vec<DetectedVolume>, Result<()>) {
+    let mut finder = deep::BootFinder::default();
+    let result = crate::carve::carve_with(
+        src,
+        opts,
+        &mut |pos, data| finder.look_at(pos, data),
+        progress,
+        on_found,
+        cancel,
+    );
+    (finder.volumes(src, known), result.map(|_| ()))
 }
 
 fn read_prefix(src: &dyn BlockSource, offset: u64, want: usize) -> Result<Vec<u8>> {

@@ -59,6 +59,9 @@ pub struct FsEntry {
     /// Where the file's bytes live on the volume, in file order. Empty when the data is
     /// stored inside metadata (e.g. NTFS resident data) or unknown.
     pub extents: Vec<Extent>,
+    /// The filesystem no longer says for certain where the data is, so `extents` is the
+    /// best guess and the content needs checking.
+    pub location_uncertain: bool,
 }
 
 /// A read-only filesystem parser opened over one volume.

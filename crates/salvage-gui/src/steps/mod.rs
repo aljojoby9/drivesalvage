@@ -1,3 +1,4 @@
+mod preview;
 pub mod protect;
 pub mod recover;
 pub mod repair;

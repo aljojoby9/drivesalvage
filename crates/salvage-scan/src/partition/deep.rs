@@ -11,6 +11,34 @@ const SECTOR: usize = 512;
 /// Upper bound on remembered hits so a disk full of boot-sector lookalikes stays bounded.
 const MAX_HITS: usize = 100_000;
 
+/// Collects boot sectors from whatever stretches of the drive it is shown.
+#[derive(Default)]
+pub(super) struct BootFinder {
+    hits: Vec<(u64, BootInfo)>,
+}
+
+impl BootFinder {
+    pub(super) fn look_at(&mut self, pos: u64, data: &[u8]) {
+        let lead = (pos.next_multiple_of(SECTOR as u64) - pos) as usize;
+        let sectors = data.get(lead..).unwrap_or(&[]).as_chunks::<SECTOR>().0;
+        for (i, sector) in sectors.iter().enumerate() {
+            if sector[510] == 0x55 && sector[511] == 0xAA && self.hits.len() < MAX_HITS {
+                if let Some(info) = parse_boot(sector) {
+                    self.hits.push((pos + (lead + i * SECTOR) as u64, info));
+                }
+            }
+        }
+    }
+
+    pub(super) fn volumes(
+        &self,
+        src: &dyn BlockSource,
+        known: &[DetectedVolume],
+    ) -> Vec<DetectedVolume> {
+        resolve(src, known, &self.hits, src.len())
+    }
+}
+
 pub(super) fn scan(
     src: &dyn BlockSource,
     known: &[DetectedVolume],
@@ -20,7 +48,7 @@ pub(super) fn scan(
 ) -> Result<Vec<DetectedVolume>> {
     let total = src.len();
     let mut buf = vec![0u8; CHUNK];
-    let mut hits: Vec<(u64, BootInfo)> = Vec::new();
+    let mut finder = BootFinder::default();
     let mut pos = 0u64;
     while pos < total {
         cancel.check()?;
@@ -30,23 +58,17 @@ pub(super) fn scan(
                 offset: pos,
                 source,
             })?;
-        for (i, sector) in buf[..want].as_chunks::<SECTOR>().0.iter().enumerate() {
-            if sector[510] == 0x55 && sector[511] == 0xAA && hits.len() < MAX_HITS {
-                if let Some(info) = parse_boot(sector) {
-                    hits.push((pos + (i * SECTOR) as u64, info));
-                }
-            }
-        }
+        finder.look_at(pos, &buf[..want]);
         pos += want as u64;
         if throttle.due() {
             progress(&ScanProgress {
                 position: pos,
                 total,
-                found: (known.len() + hits.len()) as u64,
+                found: (known.len() + finder.hits.len()) as u64,
             });
         }
     }
-    Ok(resolve(src, known, &hits, total))
+    Ok(finder.volumes(src, known))
 }
 
 /// Decides, per boot-sector hit, whether it is a volume's first sector or its backup

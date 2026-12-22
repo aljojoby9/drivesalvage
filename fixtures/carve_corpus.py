@@ -90,6 +90,9 @@ def media_samples(cache: Path) -> list[tuple[str, bytes]]:
         ("mkv", ffmpeg_clip(cache, "clip.mkv", [*video, "-f", "matroska"])),
         ("webm", ffmpeg_clip(cache, "clip.webm",
                              ["-c:v", "libvpx", "-b:v", "200k", "-c:a", "libvorbis", "-f", "webm"])),
+        ("flac", ffmpeg_clip(cache, "clip.flac", ["-vn", "-c:a", "flac", "-f", "flac"])),
+        ("ogg", ffmpeg_clip(cache, "clip.ogg", ["-vn", "-c:a", "libvorbis", "-f", "ogg"])),
+        ("opus", ffmpeg_clip(cache, "clip.opus", ["-vn", "-c:a", "libopus", "-ar", "48000", "-f", "opus"])),
         ("tif", pillow_image("carve-tiff", "TIFF")),
         ("webp", pillow_image("carve-webp", "WEBP", quality=80)),
     ]

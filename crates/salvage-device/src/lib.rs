@@ -41,6 +41,12 @@ pub fn list_devices() -> Result<Vec<DeviceInfo>> {
     platform::list_devices()
 }
 
+/// A cheap value that changes when a drive is connected, removed or gets new media.
+/// [`list_devices`] takes seconds on Windows; this takes milliseconds, so it can be polled.
+pub fn device_signature() -> u64 {
+    platform::device_signature()
+}
+
 /// True when raw devices can be opened right now. On macOS this is always true because
 /// opening prompts for authorisation on demand.
 pub fn has_raw_access() -> bool {

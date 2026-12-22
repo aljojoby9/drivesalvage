@@ -4,10 +4,10 @@ use salvage_io::model::{
     CarveOptions, CarvedFile, DetectOptions, DetectedVolume, DeviceInfo, ScanProgress,
 };
 use salvage_io::{
-    BadSectorMap, BlockSource, CancelToken, EntryId, FileSource, FileSystemReader, FsEntry, FsKind,
-    SalvageError, SharedSource, SubSource, TolerantSource,
+    BadSectorMap, BlockSource, ByteRange, CancelToken, EntryId, EntryState, FileSource,
+    FileSystemReader, FsEntry, FsKind, SalvageError, SharedSource, SubSource, TolerantSource,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -72,6 +72,8 @@ pub struct MountedVolume {
     disk_bad: Arc<BadSectorMap>,
     children: HashMap<Option<EntryId>, Vec<usize>>,
     by_id: HashMap<EntryId, usize>,
+    /// Deleted files whose space other files now use, and how many bytes of it.
+    overwritten: HashMap<EntryId, u64>,
 }
 
 impl MountedVolume {
@@ -112,6 +114,10 @@ impl MountedVolume {
                 });
             }
         }
+        let overwritten = reader
+            .as_ref()
+            .map(|r| overwritten_files(r.entries()))
+            .unwrap_or_default();
         Self {
             index,
             detected,
@@ -123,6 +129,7 @@ impl MountedVolume {
             disk_bad,
             children,
             by_id,
+            overwritten,
         }
     }
 
@@ -194,9 +201,52 @@ impl MountedVolume {
             .unwrap_or(0)
     }
 
+    /// Bytes of a deleted file whose space now belongs to other files, so its own data there
+    /// is gone.
+    pub fn overwritten_bytes(&self, id: EntryId) -> u64 {
+        self.overwritten.get(&id).copied().unwrap_or(0)
+    }
+
+    /// Bytes the filesystem no longer has a location for; they are recovered as zeros.
+    pub fn missing_bytes(&self, id: EntryId) -> u64 {
+        // On NTFS, small and sparse files legitimately have fewer extents than bytes.
+        if self.kind == Some(FsKind::Ntfs) {
+            return 0;
+        }
+        self.entry(id).filter(|e| !e.is_dir).map_or(0, |e| {
+            e.size.saturating_sub(e.extents.iter().map(|x| x.len).sum())
+        })
+    }
+
     pub fn is_mounted(&self) -> bool {
         self.reader.is_some()
     }
+}
+
+/// For every deleted file, how much of its space live files occupy.
+fn overwritten_files(entries: &[FsEntry]) -> HashMap<EntryId, u64> {
+    let live = BadSectorMap::from_ranges(
+        entries
+            .iter()
+            .filter(|e| e.state == EntryState::Active)
+            .flat_map(|e| &e.extents)
+            .map(|x| ByteRange {
+                start: x.offset,
+                len: x.len,
+            }),
+    );
+    entries
+        .iter()
+        .filter(|e| e.state == EntryState::Deleted)
+        .filter_map(|e| {
+            let lost: u64 = e
+                .extents
+                .iter()
+                .map(|x| live.bad_bytes_in(x.offset, x.len))
+                .sum();
+            (lost > 0).then_some((e.id, lost))
+        })
+        .collect()
 }
 
 pub struct Session {
@@ -205,6 +255,8 @@ pub struct Session {
     pub(crate) bad: Arc<BadSectorMap>,
     pub(crate) volumes: Vec<MountedVolume>,
     pub(crate) carved: Vec<CarvedFile>,
+    tolerant: Arc<TolerantSource>,
+    duplicates: usize,
 }
 
 impl Session {
@@ -212,7 +264,7 @@ impl Session {
     pub fn open_device(device: &DeviceInfo) -> Result<Self> {
         let raw = salvage_device::open_device(device)?;
         let bad = Arc::new(BadSectorMap::new());
-        let source: SharedSource = Arc::new(TolerantSource::new(raw, bad.clone()));
+        let source = Arc::new(TolerantSource::new(raw, bad.clone()));
         Ok(Self::new(
             SourceInfo {
                 description: format!("{} ({})", device.model, device.path),
@@ -248,7 +300,7 @@ impl Session {
             }
         }
         let raw: SharedSource = Arc::new(file);
-        let source: SharedSource = Arc::new(TolerantSource::new(raw, bad.clone()));
+        let source = Arc::new(TolerantSource::new(raw, bad.clone()));
         Ok(Self::new(
             SourceInfo {
                 description: path.display().to_string(),
@@ -261,10 +313,12 @@ impl Session {
         ))
     }
 
-    fn new(info: SourceInfo, source: SharedSource, bad: Arc<BadSectorMap>) -> Self {
+    fn new(info: SourceInfo, tolerant: Arc<TolerantSource>, bad: Arc<BadSectorMap>) -> Self {
         Self {
             info,
-            source,
+            source: tolerant.clone(),
+            tolerant,
+            duplicates: 0,
             bad,
             volumes: Vec::new(),
             carved: Vec::new(),
@@ -291,6 +345,50 @@ impl Session {
         &self.carved
     }
 
+    /// Deep-scan finds left out because the same file is listed with its name.
+    pub fn duplicates_hidden(&self) -> usize {
+        self.duplicates
+    }
+
+    /// Fails once the drive has been unplugged. A lost drive can surface as almost any
+    /// parser error, so this is checked instead of inspecting errors.
+    pub(crate) fn check_connected(&self) -> Result<()> {
+        if self.tolerant.is_lost() {
+            return Err(SalvageError::Disconnected);
+        }
+        Ok(())
+    }
+
+    /// The first bytes of a file, for showing a preview without recovering it.
+    pub fn preview(&self, file: FileRef, max: usize, cancel: &CancelToken) -> Result<Vec<u8>> {
+        let mut out = Capped {
+            data: Vec::new(),
+            max,
+        };
+        let result = match file {
+            FileRef::Entry { volume, id } => {
+                let reader = self
+                    .volumes
+                    .get(volume)
+                    .and_then(|v| v.reader.as_ref())
+                    .ok_or_else(|| SalvageError::Other("volume is not mounted".into()))?;
+                guarded(|| reader.read_file(id, &mut out, cancel)).map(|_| ())
+            }
+            FileRef::Carved { index } => {
+                let c = self.carved.get(index).ok_or_else(|| {
+                    SalvageError::Other(format!("deep-scan result {index} does not exist"))
+                })?;
+                crate::recover::copy_range(self.source.as_ref(), c.offset, c.len, &mut out, cancel)
+            }
+        };
+        self.check_connected()?;
+        // Reaching the cap stops the reader with an error; that is success here.
+        if out.data.len() < max {
+            result?;
+        }
+        Ok(out.data)
+    }
+
     /// Detects partitions, mounts every readable filesystem and optionally deep-scans.
     /// Replaces the results of any previous scan. If cancelled during the deep scan, the
     /// volumes and the files carved so far are kept and `Err(Cancelled)` is returned.
@@ -302,6 +400,7 @@ impl Session {
     ) -> Result<()> {
         self.volumes.clear();
         self.carved.clear();
+        self.duplicates = 0;
 
         on_update(&ScanUpdate {
             phase: ScanPhase::DetectingVolumes,
@@ -309,10 +408,16 @@ impl Session {
             message: "Looking for partitions".into(),
         });
         let source = self.source.clone();
+        // A deep scan reads the whole surface anyway and looks for lost partitions on the
+        // way, so a separate pass would only double the time.
+        let detect = DetectOptions {
+            deep: opts.detect.deep && !opts.carve,
+            tables_only: opts.carve,
+        };
         let detected = guarded(|| {
             salvage_scan::detect_volumes(
                 source.as_ref(),
-                &opts.detect,
+                &detect,
                 &mut |p| {
                     on_update(&ScanUpdate {
                         phase: ScanPhase::DetectingVolumes,
@@ -322,10 +427,60 @@ impl Session {
                 },
                 cancel,
             )
-        })?;
+        });
+        self.check_connected()?;
+        let detected = detected?;
+        self.mount_all(&detected, on_update, Some(cancel))?;
 
-        for (index, volume) in detected.into_iter().enumerate() {
-            cancel.check()?;
+        if opts.carve {
+            const MESSAGE: &str = "Searching the whole drive for lost files and partitions";
+            on_update(&ScanUpdate {
+                phase: ScanPhase::DeepScan,
+                progress: None,
+                message: MESSAGE.into(),
+            });
+            let mut carved = Vec::new();
+            let mut lost_volumes = Vec::new();
+            let result = guarded(|| {
+                let (volumes, result) = salvage_scan::deep_scan(
+                    source.as_ref(),
+                    &detected,
+                    &opts.carve_options,
+                    &mut |p| {
+                        on_update(&ScanUpdate {
+                            phase: ScanPhase::DeepScan,
+                            progress: Some(*p),
+                            message: MESSAGE.into(),
+                        })
+                    },
+                    &mut |f| carved.push(f.clone()),
+                    cancel,
+                );
+                lost_volumes = volumes;
+                result
+            });
+            // Keep what was found even when the scan was stopped or the drive vanished.
+            self.carved = carved;
+            self.check_connected()?;
+            let mounted = self.mount_all(&lost_volumes, on_update, None);
+            self.hide_duplicates();
+            mounted?;
+            result?;
+        }
+        Ok(())
+    }
+
+    fn mount_all(
+        &mut self,
+        volumes: &[DetectedVolume],
+        on_update: &mut dyn FnMut(&ScanUpdate),
+        cancel: Option<&CancelToken>,
+    ) -> Result<()> {
+        for volume in volumes {
+            if let Some(c) = cancel {
+                c.check()?;
+            }
+            let index = self.volumes.len();
             on_update(&ScanUpdate {
                 phase: ScanPhase::ReadingFilesystem { volume: index },
                 progress: None,
@@ -337,38 +492,36 @@ impl Session {
                 volume.len,
             ));
             let reader = mount(view, volume.fs_hint);
+            self.check_connected()?;
             if let Err(e) = &reader {
                 log::warn!("volume at byte {} not mounted: {e}", volume.offset);
             }
-            self.volumes
-                .push(MountedVolume::new(index, volume, reader, self.bad.clone()));
-        }
-
-        if opts.carve {
-            on_update(&ScanUpdate {
-                phase: ScanPhase::DeepScan,
-                progress: None,
-                message: "Searching the whole drive for files by their content".into(),
-            });
-            let carved = &mut self.carved;
-            let source = &self.source;
-            guarded(|| {
-                salvage_scan::carve(
-                    source.as_ref(),
-                    &opts.carve_options,
-                    &mut |p| {
-                        on_update(&ScanUpdate {
-                            phase: ScanPhase::DeepScan,
-                            progress: Some(*p),
-                            message: "Searching the whole drive for files by their content".into(),
-                        })
-                    },
-                    &mut |f| carved.push(f.clone()),
-                    cancel,
-                )
-            })?;
+            self.volumes.push(MountedVolume::new(
+                index,
+                volume.clone(),
+                reader,
+                self.bad.clone(),
+            ));
         }
         Ok(())
+    }
+
+    /// Deep scan also finds every file that is still listed. Those come back complete and
+    /// with their names from the filesystem, so the nameless copies are only clutter.
+    fn hide_duplicates(&mut self) {
+        let listed: HashSet<u64> = self
+            .volumes
+            .iter()
+            .flat_map(|v| {
+                v.entries()
+                    .iter()
+                    .filter(|e| e.state == EntryState::Active && v.missing_bytes(e.id) == 0)
+                    .filter_map(|e| Some(v.detected.offset + e.extents.first()?.offset))
+            })
+            .collect();
+        let before = self.carved.len();
+        self.carved.retain(|c| !listed.contains(&c.offset));
+        self.duplicates = before - self.carved.len();
     }
 
     /// Copies the selected files to `dest` (which must not be on the source device),
@@ -382,6 +535,27 @@ impl Session {
         cancel: &CancelToken,
     ) -> Result<RecoveryReport> {
         crate::recover::run(self, selection, dest, opts, progress, cancel)
+    }
+}
+
+/// Collects up to `max` bytes, then stops the reader.
+struct Capped {
+    data: Vec<u8>,
+    max: usize,
+}
+
+impl std::io::Write for Capped {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = buf.len().min(self.max - self.data.len());
+        if n == 0 && !buf.is_empty() {
+            return Err(std::io::Error::other("preview limit reached"));
+        }
+        self.data.extend_from_slice(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 

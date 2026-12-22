@@ -1,7 +1,7 @@
 //! CSV, HTML and JSON reports written next to the recovered files.
 
 use super::naming::utc_datetime;
-use super::{FileStatus, RecoveryReport};
+use super::{FileStatus, RecoveredFile, RecoveryReport};
 use crate::session::Session;
 use crate::Result;
 use salvage_io::{EntryState, SalvageError};
@@ -23,20 +23,29 @@ pub(super) fn write_all(report: &mut RecoveryReport, session: &Session) -> Resul
     Ok(())
 }
 
-fn condition(status: &FileStatus) -> (&'static str, u64, &str) {
+fn condition(status: &FileStatus) -> &'static str {
     match status {
-        FileStatus::Intact => ("Intact", 0, ""),
-        FileStatus::Damaged { bad_bytes } => ("Damaged", *bad_bytes, ""),
-        FileStatus::Failed { reason } => ("Failed", 0, reason.as_str()),
+        FileStatus::Intact => "Intact",
+        FileStatus::Damaged { .. } => "Damaged",
+        FileStatus::Unconfirmed => "Check",
+        FileStatus::Failed { .. } => "Failed",
+    }
+}
+
+fn note(f: &RecoveredFile) -> String {
+    let problem = f.status.problem(|n| format!("{n} bytes"));
+    let state = state_note(f.state);
+    match (state.is_empty(), problem.is_empty()) {
+        (_, true) => state.to_string(),
+        (true, false) => problem,
+        (false, false) => format!("{state}. {problem}"),
     }
 }
 
 fn state_note(state: Option<EntryState>) -> &'static str {
     match state {
         Some(EntryState::Active) => "",
-        Some(EntryState::Deleted) => {
-            "Deleted file: parts may have been overwritten by newer data before recovery"
-        }
+        Some(EntryState::Deleted) => "Deleted file",
         Some(EntryState::Orphaned) => "Original folder was lost; placed in Orphaned files",
         None => "Found by deep scan: original name and folder are unknown",
     }
@@ -53,11 +62,13 @@ fn csv_field(s: &str) -> String {
 fn csv(report: &RecoveryReport) -> String {
     let mut out = String::from("source,destination,size_bytes,sha256,condition,bad_bytes,note\r\n");
     for f in &report.files {
-        let (cond, bad, reason) = condition(&f.status);
-        let note = if reason.is_empty() {
-            state_note(f.state)
-        } else {
-            reason
+        let bad = match f.status {
+            FileStatus::Damaged {
+                unreadable,
+                overwritten,
+                missing,
+            } => unreadable + overwritten + missing,
+            _ => 0,
         };
         let dest = f
             .dest
@@ -71,9 +82,9 @@ fn csv(report: &RecoveryReport) -> String {
             csv_field(&dest),
             f.size,
             f.sha256.as_deref().unwrap_or(""),
-            cond,
+            condition(&f.status),
             bad,
-            csv_field(note)
+            csv_field(&note(f))
         );
     }
     out
@@ -110,17 +121,7 @@ fn html(report: &RecoveryReport, session: &Session) -> String {
     };
     let mut rows = String::new();
     for f in &report.files {
-        let (cond, bad, reason) = condition(&f.status);
-        let note = if reason.is_empty() {
-            state_note(f.state)
-        } else {
-            reason
-        };
-        let detail = if bad > 0 {
-            format!("{note} {bad} bytes were unreadable and are zero-filled.")
-        } else {
-            note.to_string()
-        };
+        let cond = condition(&f.status);
         let dest = f
             .dest
             .as_ref()
@@ -134,7 +135,7 @@ fn html(report: &RecoveryReport, session: &Session) -> String {
             esc(&dest),
             f.size,
             cond,
-            esc(detail.trim()),
+            esc(&note(f)),
             f.sha256.as_deref().unwrap_or("")
         );
     }
@@ -148,12 +149,12 @@ h1{{font-size:22px;margin:0 0 4px}} .meta{{color:#5b6576;margin-bottom:20px}}
 .card b{{display:block;font-size:22px}} .ok b{{color:#1a7f4b}} .warn b{{color:#a35d00}} .bad b{{color:#b42318}}
 table{{border-collapse:collapse;width:100%}} th,td{{text-align:left;padding:6px 8px;border-bottom:1px solid #e4e7ec;vertical-align:top}}
 th{{background:#f8f9fb;position:sticky;top:0}} .num{{text-align:right;white-space:nowrap}} .hash{{font-family:monospace;font-size:11px;color:#5b6576;word-break:break-all}}
-tr.damaged td:nth-child(4){{color:#a35d00;font-weight:600}} tr.failed td:nth-child(4){{color:#b42318;font-weight:600}} tr.intact td:nth-child(4){{color:#1a7f4b}}
+tr.damaged td:nth-child(4),tr.check td:nth-child(4){{color:#a35d00;font-weight:600}} tr.failed td:nth-child(4){{color:#b42318;font-weight:600}} tr.intact td:nth-child(4){{color:#1a7f4b}}
 </style></head><body>
 <h1>DriveSalvage recovery report</h1>
 <div class="meta">Source: {source}<br>Created: {created} UTC<br>Status: {status}<br>The source drive was only read, never written.</div>
-<div class="cards"><div class="card ok"><b>{intact}</b>Intact</div><div class="card warn"><b>{damaged}</b>Damaged</div><div class="card bad"><b>{failed}</b>Failed</div><div class="card"><b>{bytes}</b>Bytes recovered</div></div>
-<p><b>Intact</b>: every byte was read from healthy sectors and the copy was verified with SHA-256. <b>Damaged</b>: recovered, but part of it sat on unreadable sectors, which are filled with zeros.</p>
+<div class="cards"><div class="card ok"><b>{intact}</b>Intact</div><div class="card warn"><b>{damaged}</b>Damaged or to check</div><div class="card bad"><b>{failed}</b>Failed</div><div class="card"><b>{bytes}</b>Bytes recovered</div></div>
+<p><b>Intact</b>: every byte was read from healthy sectors and the copy was verified with SHA-256. <b>Damaged</b>: recovered, but part of it was unreadable or already overwritten; the notes say how much. <b>Check</b>: recovered, but open it to make sure it is the right file.</p>
 <table><thead><tr><th>Original location</th><th>Recovered to</th><th class="num">Size (bytes)</th><th>Condition</th><th>Notes</th><th>SHA-256</th></tr></thead>
 <tbody>
 {rows}</tbody></table></body></html>
