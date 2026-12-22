@@ -13,7 +13,8 @@ pub use badmap::{BadSectorMap, ByteRange};
 pub use cancel::{CancelToken, Cancelled};
 pub use fs::{EntryId, EntryState, Extent, FileSystemReader, FsEntry, FsKind};
 pub use source::{
-    BlockSource, FileSource, MemorySource, PatchedSource, SourceReader, SubSource, TolerantSource,
+    is_device_lost, BlockSource, FileSource, MemorySource, PatchedSource, SourceReader, SubSource,
+    TolerantSource,
 };
 
 use std::sync::Arc;
@@ -36,6 +37,8 @@ pub enum SalvageError {
     Corrupt(String),
     #[error("operation cancelled")]
     Cancelled,
+    #[error("the drive was disconnected or stopped responding")]
+    Disconnected,
     #[error("unsafe operation refused: {0}")]
     Unsafe(String),
     #[error("{0}")]

@@ -41,9 +41,22 @@ impl BadSectorMap {
             return;
         }
         let mut ranges = self.lock();
-        let idx = ranges.partition_point(|r| r.start < range.start);
-        ranges.insert(idx, range);
-        coalesce(&mut ranges);
+        // Everything touching the new range is replaced by one merged range.
+        let lo = ranges.partition_point(|r| r.end() < range.start);
+        let hi = ranges.partition_point(|r| r.start <= range.end());
+        let start = ranges[lo..hi]
+            .first()
+            .map_or(range.start, |r| r.start.min(range.start));
+        let end = ranges[lo..hi]
+            .last()
+            .map_or(range.end(), |r| r.end().max(range.end()));
+        ranges.splice(
+            lo..hi,
+            [ByteRange {
+                start,
+                len: end - start,
+            }],
+        );
     }
 
     pub fn overlaps(&self, start: u64, len: u64) -> bool {
@@ -98,20 +111,6 @@ impl BadSectorMap {
         // that breaks invariants worse than losing one insert, so recover the data.
         self.ranges.lock().unwrap_or_else(|e| e.into_inner())
     }
-}
-
-fn coalesce(ranges: &mut Vec<ByteRange>) {
-    let mut out: Vec<ByteRange> = Vec::with_capacity(ranges.len());
-    for r in ranges.drain(..) {
-        match out.last_mut() {
-            Some(last) if r.start <= last.end() => {
-                let end = last.end().max(r.end());
-                last.len = end - last.start;
-            }
-            _ => out.push(r),
-        }
-    }
-    *ranges = out;
 }
 
 #[cfg(test)]

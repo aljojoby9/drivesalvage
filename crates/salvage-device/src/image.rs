@@ -4,7 +4,7 @@
 use crate::map::{load_regions, map_path_for, save_regions};
 use crate::regions::{RegionMap, State};
 use salvage_io::model::{ImagingOptions, ImagingPhase, ImagingProgress, ImagingReport};
-use salvage_io::{BlockSource, CancelToken, Result, SalvageError};
+use salvage_io::{is_device_lost, BlockSource, CancelToken, Result, SalvageError};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
@@ -418,6 +418,12 @@ impl Engine<'_> {
                 self.rate.bytes += len;
                 true
             }
+            // Marking the rest of a missing drive "bad" would make this image look finished
+            // and unlock erasing the drive. Stop instead; the image can be resumed.
+            Err(e) if is_device_lost(&e) => {
+                log::error!("lost {}: {e}", self.source_label);
+                return Err(SalvageError::Disconnected);
+            }
             Err(e) => {
                 log::debug!("read failed at {start}+{len} on {}: {e}", self.source_label);
                 false
@@ -486,6 +492,7 @@ mod tests {
         flaky: Mutex<HashMap<u64, u32>>,
         reads: AtomicU64,
         cancel_after: Option<(u64, CancelToken)>,
+        unplug_after: Option<u64>,
     }
 
     impl SimSource {
@@ -498,6 +505,7 @@ mod tests {
                 flaky: Mutex::new(HashMap::new()),
                 reads: AtomicU64::new(0),
                 cancel_after: None,
+                unplug_after: None,
             }
         }
     }
@@ -513,6 +521,9 @@ mod tests {
                 if n >= *limit {
                     token.cancel();
                 }
+            }
+            if self.unplug_after.is_some_and(|limit| n > limit) {
+                return Err(io::ErrorKind::NotConnected.into());
             }
             if offset >= self.len() {
                 return Ok(0);
@@ -623,6 +634,26 @@ mod tests {
                 ImagingPhase::Finished
             ]
         );
+    }
+
+    #[test]
+    fn unplugging_stops_the_copy_and_it_can_be_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.img");
+        let mut src = SimSource::new(200 * 512);
+        src.unplug_after = Some(3);
+        let run = |src: &SimSource| {
+            create_image(src, &path, &opts(8192), &mut |_| {}, &CancelToken::new())
+        };
+        assert!(matches!(run(&src), Err(SalvageError::Disconnected)));
+        let map = crate::load_map(&crate::map_path_for(&path)).unwrap();
+        assert!(!map.complete, "a missing drive must not look fully copied");
+        assert!(map.bad_ranges.is_empty());
+
+        src.unplug_after = None;
+        let report = run(&src).unwrap();
+        assert!(report.complete && report.bad_ranges.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), src.data);
     }
 
     #[test]

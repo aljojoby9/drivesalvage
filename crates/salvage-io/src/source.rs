@@ -3,6 +3,7 @@ use crate::SharedSource;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// A read-only, random-access byte source: a raw device, a disk image, or a view of one.
@@ -232,50 +233,114 @@ impl BlockSource for PatchedSource {
     }
 }
 
+/// True for errors that mean the device itself is gone (unplugged, powered off), as
+/// opposed to a sector that cannot be read.
+///
+/// The two must never be confused: treating a missing drive as "all sectors bad" would
+/// let an unfinished rescue look finished.
+pub fn is_device_lost(e: &io::Error) -> bool {
+    if e.kind() == io::ErrorKind::NotConnected {
+        return true;
+    }
+    #[cfg(windows)]
+    // INVALID_HANDLE, NOT_READY, DEV_NOT_EXIST, NO_SUCH_DEVICE, NO_MEDIA_IN_DRIVE,
+    // DEVICE_NOT_CONNECTED, DEVICE_REMOVED
+    const CODES: [i32; 7] = [6, 21, 55, 433, 1112, 1167, 1617];
+    #[cfg(unix)]
+    const CODES: [i32; 2] = [libc_codes::ENXIO, libc_codes::ENODEV];
+    e.raw_os_error().is_some_and(|c| CODES.contains(&c))
+}
+
+/// Same values on Linux and macOS.
+#[cfg(unix)]
+mod libc_codes {
+    pub const ENXIO: i32 = 6;
+    pub const ENODEV: i32 = 19;
+}
+
+fn disconnected() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotConnected,
+        "the drive was disconnected or stopped responding",
+    )
+}
+
 /// Wraps a source so that unreadable sectors never abort a scan or a recovery.
 ///
-/// On a read error the range is retried sector by sector; sectors that still fail are
+/// On a read error the range is narrowed down step by step; sectors that still fail are
 /// returned as zeros and recorded in the shared [`BadSectorMap`]. Sectors already
 /// known to be bad are not re-read, which limits stress on failing hardware.
+///
+/// Losing the whole device is different: it is reported as an error, and stays one.
 pub struct TolerantSource {
     inner: SharedSource,
     bad: Arc<BadSectorMap>,
     sector: u64,
+    lost: AtomicBool,
 }
+
+/// Size tried between a full request and single sectors, so that one bad sector costs
+/// a few dozen extra reads instead of one per sector of a multi-megabyte request.
+const RETRY_PIECE: u64 = 64 << 10;
 
 impl TolerantSource {
     pub fn new(inner: SharedSource, bad: Arc<BadSectorMap>) -> Self {
         let sector = u64::from(inner.sector_size().max(512));
-        Self { inner, bad, sector }
+        Self {
+            inner,
+            bad,
+            sector,
+            lost: AtomicBool::new(false),
+        }
     }
 
     pub fn bad_map(&self) -> &Arc<BadSectorMap> {
         &self.bad
     }
 
-    fn read_sectorwise(&self, offset: u64, buf: &mut [u8]) {
+    /// True once the device has disappeared; every later read fails.
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
+    }
+
+    /// `Ok(true)` when read, `Ok(false)` when the range holds an unreadable sector.
+    fn try_read(&self, offset: u64, buf: &mut [u8]) -> io::Result<bool> {
+        match self.inner.read_exact_at(offset, buf) {
+            Ok(()) => Ok(true),
+            Err(e) if is_device_lost(&e) => {
+                log::error!("lost {}: {e}", self.inner.describe());
+                self.lost.store(true, Ordering::Relaxed);
+                Err(disconnected())
+            }
+            Err(_) => Ok(false),
+        }
+    }
+
+    fn read_in_steps(&self, offset: u64, buf: &mut [u8], step: u64) -> io::Result<()> {
         let end = offset + buf.len() as u64;
         let mut pos = offset;
         while pos < end {
-            let sector_end = ((pos / self.sector) + 1) * self.sector;
-            let chunk_end = sector_end.min(end);
-            let dst = &mut buf[(pos - offset) as usize..(chunk_end - offset) as usize];
-            let sector_start = pos - pos % self.sector;
-            if self.bad.overlaps(sector_start, self.sector) {
-                dst.fill(0);
-            } else if self.inner.read_exact_at(pos, dst).is_err() {
-                log::warn!(
-                    "unreadable sector at byte {sector_start} on {}",
-                    self.inner.describe()
-                );
-                self.bad.insert(ByteRange {
-                    start: sector_start,
-                    len: self.sector,
-                });
-                dst.fill(0);
+            let start = pos - pos % step;
+            let piece_end = (start + step).min(end);
+            let dst = &mut buf[(pos - offset) as usize..(piece_end - offset) as usize];
+            let known_bad = self.bad.overlaps(start, step);
+            if known_bad || !self.try_read(pos, dst)? {
+                if step > self.sector {
+                    self.read_in_steps(pos, dst, self.sector)?;
+                } else {
+                    if !known_bad {
+                        log::warn!(
+                            "unreadable sector at byte {start} on {}",
+                            self.inner.describe()
+                        );
+                        self.bad.insert(ByteRange { start, len: step });
+                    }
+                    dst.fill(0);
+                }
             }
-            pos = chunk_end;
+            pos = piece_end;
         }
+        Ok(())
     }
 }
 
@@ -293,11 +358,13 @@ impl BlockSource for TolerantSource {
         if n == 0 {
             return Ok(0);
         }
-        let buf = &mut buf[..n];
-        if !self.bad.overlaps(offset, n as u64) && self.inner.read_exact_at(offset, buf).is_ok() {
-            return Ok(n);
+        if self.is_lost() {
+            return Err(disconnected());
         }
-        self.read_sectorwise(offset, buf);
+        let buf = &mut buf[..n];
+        if self.bad.overlaps(offset, n as u64) || !self.try_read(offset, buf)? {
+            self.read_in_steps(offset, buf, RETRY_PIECE.max(self.sector))?;
+        }
         Ok(n)
     }
 
@@ -393,6 +460,71 @@ mod tests {
                 start: 1536,
                 len: 512
             }]
+        );
+    }
+
+    #[test]
+    fn one_bad_sector_costs_few_reads() {
+        struct Counting(FlakySource, std::sync::atomic::AtomicUsize);
+        impl BlockSource for Counting {
+            fn len(&self) -> u64 {
+                self.0.len()
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                self.0.read_at(offset, buf)
+            }
+            fn describe(&self) -> String {
+                "counting".into()
+            }
+        }
+        let flaky = Arc::new(Counting(
+            FlakySource {
+                data: vec![1; 4 << 20],
+                bad_sector: 5000,
+            },
+            Default::default(),
+        ));
+        let bad = Arc::new(BadSectorMap::new());
+        let src = TolerantSource::new(flaky.clone(), bad.clone());
+        let mut buf = vec![0u8; 4 << 20];
+        src.read_exact_at(0, &mut buf).unwrap();
+        assert_eq!(bad.total_bad_bytes(), 512);
+        assert_eq!(buf.iter().filter(|&&b| b == 0).count(), 512);
+        let reads = flaky.1.load(Ordering::Relaxed);
+        assert!(reads < 300, "{reads} reads for one bad sector in 4 MiB");
+    }
+
+    #[test]
+    fn unplugged_device_is_an_error_not_bad_sectors() {
+        struct Unplugged;
+        impl BlockSource for Unplugged {
+            fn len(&self) -> u64 {
+                1 << 40
+            }
+            fn read_at(&self, _: u64, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::from_raw_os_error(if cfg!(windows) {
+                    1167
+                } else {
+                    libc_enxio()
+                }))
+            }
+            fn describe(&self) -> String {
+                "unplugged".into()
+            }
+        }
+        fn libc_enxio() -> i32 {
+            6
+        }
+        let bad = Arc::new(BadSectorMap::new());
+        let src = TolerantSource::new(Arc::new(Unplugged), bad.clone());
+        let mut buf = vec![0u8; 1 << 20];
+        let err = src.read_at(0, &mut buf).unwrap_err();
+        assert!(is_device_lost(&err));
+        assert!(src.is_lost());
+        assert!(
+            bad.is_empty(),
+            "a missing drive must not be recorded as bad"
         );
     }
 

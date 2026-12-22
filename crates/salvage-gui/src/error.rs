@@ -52,6 +52,12 @@ fn plain_message(what: &str, err: &SalvageError) -> String {
     match err {
         SalvageError::Unsafe(msg) => msg.clone(),
         SalvageError::Cancelled => "The operation was stopped before it finished.".to_owned(),
+        SalvageError::Disconnected => {
+            "The drive was unplugged or stopped responding. Connect it again, \
+             preferably to a different USB port, then start over from \"Choose source\". \
+             A safety copy continues from where it stopped."
+                .to_owned()
+        }
         SalvageError::IoAt { .. } | SalvageError::Io(_) => format!(
             "{what} could not finish because the disk could not be read or written. \
              Check that it is still connected, then try again."
