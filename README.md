@@ -17,6 +17,7 @@ your files are safe.
 | Recently deleted files | Recovered when their space has not been reused (best effort; FAT loses the first letter of short names) |
 | Drive was quick-formatted | Deep scan finds photos, documents, archives, audio and video by their content (names and folders are lost) |
 | Bad sectors | Unreadable areas are skipped and retried; affected files are marked **Damaged** and the report lists exactly which |
+| Drive unplugged or drops out part-way | The scan keeps what it found and a safety copy can be resumed; missing data is never counted as a bad sector |
 | Physically dead drive (not detected, clicking) | No software can help; a professional lab is needed |
 
 Files found through the filesystem come back with their original names, folders and
@@ -25,16 +26,25 @@ with the matching extension:
 
 | Kind | Formats |
 |---|---|
-| Photos | JPEG, PNG, GIF, BMP, TIFF, WebP, HEIC/HEIF, AVIF |
-| Camera RAW | CR2, CR3, NEF, ARW, DNG, ORF, PEF, SRW, DCR, 3FR, IIQ |
-| Video | MP4, MOV, M4V, 3GP, AVI, MKV, WebM |
-| Audio | MP3, WAV, M4A |
+| Photos and artwork | JPEG, PNG, GIF, BMP, TIFF, WebP, HEIC/HEIF, AVIF, PSD |
+| Camera RAW | CR2, CR3, NEF, ARW, DNG, ORF, PEF, SRW, DCR, 3FR, IIQ, RAF |
+| Video | MP4, MOV, M4V, 3GP, AVI, MKV, WebM, OGV |
+| Audio | MP3, WAV, M4A, FLAC, OGG, Opus |
 | Documents | PDF, DOCX, XLSX, PPTX, DOC, XLS, PPT, MSG, ODT, ODS, ODP, EPUB |
 | Archives and data | ZIP, 7z, RAR, JAR, APK, SQLite |
 
 Files whose length is stored inside them (most of the above) are recovered byte-exact;
 the file list marks the rest "Size estimated". Plain-text files carry no signature and can only
 be recovered through the filesystem.
+
+Deep scan reads the drive once, and leaves out files already listed with their real
+names. Photos and videos that record when they were taken get that date in front of
+their name.
+
+Deleted files need more care, because their space may have been reused. The file list
+says so: **Overwritten** or **Partly overwritten** when other files now occupy the space,
+and **uncertain** when the drive no longer records where the file was. After recovery, an
+uncertain file is reported as **Check**: open it before relying on it.
 
 No recovery tool can promise 100%: bytes on sectors that physically cannot be read are
 gone. What DriveSalvage does guarantee is that it never makes things worse, and that
@@ -51,7 +61,7 @@ it tells you exactly which files came back complete.
    can be paused and resumed. Everything after this works from the copy.
 4. **Scan.** A quick scan reads the folders. Use **Deep scan** for formatted drives or
    when nothing is found.
-5. **Select files** and **Recover** them to a folder on a different disk. A report
+5. **Select files** (click a picture's name to preview it) and **Recover** them to a folder on a different disk. A report
    (`DriveSalvage report.html`, `.csv`, `.json`) is written next to the files.
 6. **Fix the drive (optional).** Run the system's disk check, or erase and reformat.
    This step is the only one that changes the drive.
