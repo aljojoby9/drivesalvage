@@ -159,16 +159,16 @@ fn bench_recovery() {
 }
 
 fn scan(src: &Metered) -> usize {
-    let mut found = 0;
+    let mut found = Vec::new();
     salvage_scan::deep_scan(
         src,
         &[],
         &CarveOptions::default(),
         &mut |_| {},
-        &mut |_| found += 1,
+        &mut found,
         &CancelToken::new(),
     )
     .1
     .expect("deep scan");
-    found
+    found.len()
 }

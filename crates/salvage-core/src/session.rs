@@ -453,7 +453,7 @@ impl Session {
                             message: MESSAGE.into(),
                         })
                     },
-                    &mut |f| carved.push(f.clone()),
+                    &mut carved,
                     cancel,
                 );
                 lost_volumes = volumes;

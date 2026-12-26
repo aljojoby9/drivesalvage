@@ -459,7 +459,9 @@ impl Builder<'_> {
                     EntryState::Active
                 },
                 extents,
-                location_uncertain: false,
+                // A fragmented file's chain is gone once it is deleted; reading it in one piece
+                // is only the likeliest guess.
+                location_uncertain: deleted && !set.no_fat_chain && size > self.geom.cluster_size,
             },
             read_limit,
         );
@@ -485,5 +487,65 @@ impl Builder<'_> {
                 depth: task.depth + 1,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use salvage_io::MemorySource;
+    use std::sync::Arc;
+
+    const SECTOR: usize = 512;
+    const HEAP: usize = 25 * SECTOR;
+
+    /// A deleted file's entries: contiguous files say so, fragmented ones relied on the FAT.
+    fn deleted_file(name: char, contiguous: bool, cluster: u32, size: u64) -> [u8; 96] {
+        let mut set = [0u8; 96];
+        set[0] = 0x85;
+        set[1] = 2;
+        set[4] = 0x20;
+        set[32] = 0xC0;
+        set[33] = if contiguous { 3 } else { 1 };
+        set[35] = 1;
+        set[40..48].copy_from_slice(&size.to_le_bytes());
+        set[52..56].copy_from_slice(&cluster.to_le_bytes());
+        set[56..64].copy_from_slice(&size.to_le_bytes());
+        set[64] = 0xC1;
+        set[66] = name as u8;
+        let sum = dir::set_checksum(&set);
+        set[2..4].copy_from_slice(&sum.to_le_bytes());
+        for at in [0, 32, 64] {
+            set[at] &= 0x7F;
+        }
+        set
+    }
+
+    #[test]
+    fn deleted_fragmented_file_is_flagged() {
+        let mut v = vec![0u8; HEAP + 100 * SECTOR];
+        v[3..11].copy_from_slice(b"EXFAT   ");
+        v[72..80].copy_from_slice(&125u64.to_le_bytes());
+        for (at, value) in [(80, 24u32), (84, 1), (88, 25), (92, 100), (96, 2)] {
+            v[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        v[108] = 9;
+        v[110] = 1;
+        v[510..512].copy_from_slice(&[0x55, 0xAA]);
+        v[24 * SECTOR + 8..24 * SECTOR + 12].fill(0xFF);
+        let sets = [
+            deleted_file('a', true, 10, 1500),
+            deleted_file('b', false, 20, 1500),
+            deleted_file('c', false, 30, 400),
+        ];
+        v[HEAP..HEAP + 288].copy_from_slice(&sets.concat());
+
+        let fs = ExFatReader::open(Arc::new(MemorySource::new(v, "vol"))).unwrap();
+        let got: Vec<_> = fs
+            .entries()
+            .iter()
+            .map(|e| (e.name.as_str(), e.location_uncertain))
+            .collect();
+        assert_eq!(got, [("a", false), ("b", true), ("c", false)]);
     }
 }

@@ -134,7 +134,7 @@ impl Locator {
         } else {
             (entry.size as usize).min(64)
         };
-        let hit = options.find(|&c| {
+        let mut hits = options.filter(|&c| {
             let Ok(head) = read_vec(src, geom.cluster_offset(c), head_len) else {
                 return false;
             };
@@ -144,13 +144,15 @@ impl Locator {
                 content_matches(&ext, &head) == Some(true)
             }
         });
-        match hit {
-            Some(c) => {
+        // Another deleted file of the same type can sit at one of the other places.
+        match (hits.next(), hits.next()) {
+            (Some(c), None) => {
                 self.last_high = c & !(STEP - 1);
                 Start::At(c)
             }
+            (Some(likely), Some(_)) => Start::Guess(likely),
             // Overwritten everywhere, or not what its extension says.
-            None => Start::Guess(low),
+            (None, _) => Start::Guess(low),
         }
     }
 }

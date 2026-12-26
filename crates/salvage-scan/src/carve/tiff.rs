@@ -328,7 +328,6 @@ mod tests {
             &src,
             &CarveOptions::default(),
             &mut |_| {},
-            &mut |_| {},
             &CancelToken::new(),
         )
         .unwrap();

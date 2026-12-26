@@ -180,15 +180,16 @@ fn align_up(v: u64, a: u64) -> u64 {
 }
 
 /// Finds files by their content. `on_data` sees every stretch of the source the scan reads,
-/// so other whole-surface searches can share the same pass over a slow drive.
+/// so other whole-surface searches can share the same pass over a slow drive. `results` keeps
+/// what was found before an error; earlier entries can still change while the scan runs.
 pub(crate) fn carve_with(
     src: &dyn BlockSource,
     opts: &CarveOptions,
     on_data: &mut dyn FnMut(u64, &[u8]),
     progress: &mut dyn FnMut(&ScanProgress),
-    on_found: &mut dyn FnMut(&CarvedFile),
+    results: &mut Vec<CarvedFile>,
     cancel: &CancelToken,
-) -> Result<Vec<CarvedFile>> {
+) -> Result<()> {
     let cached = CachedSource::new(src);
     let src: &dyn BlockSource = &cached;
     let total = src.len();
@@ -216,7 +217,6 @@ pub(crate) fn carve_with(
     let mut buf = vec![0u8; chunk + LOOKAHEAD];
     let mut reader = Reader::new(src, cancel);
     let mut memo = Memo::default();
-    let mut results: Vec<CarvedFile> = Vec::new();
     let mut throttle = Throttle::new();
     let mut pos = 0u64;
     // The claimed file being looked through: its index in `results` and where it ends.
@@ -285,7 +285,6 @@ pub(crate) fn carve_with(
                         taken: None,
                     };
                     file.taken = taken::taken(&mut reader, &file);
-                    on_found(&file);
                     results.push(file);
                     if exact && len > TRUSTED_CLAIM && length_is_a_claim(kind) {
                         if claimed.is_none_or(|(_, end)| q + len > end) {
@@ -320,17 +319,18 @@ pub(crate) fn carve_with(
         total,
         found: results.len() as u64,
     });
-    Ok(results)
+    Ok(())
 }
 
 pub fn carve(
     src: &dyn BlockSource,
     opts: &CarveOptions,
     progress: &mut dyn FnMut(&ScanProgress),
-    on_found: &mut dyn FnMut(&CarvedFile),
     cancel: &CancelToken,
 ) -> Result<Vec<CarvedFile>> {
-    carve_with(src, opts, &mut |_, _| {}, progress, on_found, cancel)
+    let mut results = Vec::new();
+    carve_with(src, opts, &mut |_, _| {}, progress, &mut results, cancel)?;
+    Ok(results)
 }
 
 #[cfg(test)]
@@ -342,7 +342,6 @@ pub(crate) mod test_util {
         carve(
             &MemorySource::new(disk, "test"),
             &CarveOptions::default(),
-            &mut |_| {},
             &mut |_| {},
             &CancelToken::new(),
         )

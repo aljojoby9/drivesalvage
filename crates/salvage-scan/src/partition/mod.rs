@@ -58,14 +58,14 @@ pub fn detect_volumes(
 
 /// Searches the whole surface once for both files (by content) and lost partitions.
 ///
-/// Returns the partitions not already in `known`, including those seen before an error or
-/// cancellation, together with how the scan ended.
+/// Returns the partitions not already in `known`, together with how the scan ended. Those
+/// partitions and `files` include everything seen before an error or cancellation.
 pub fn deep_scan(
     src: &dyn BlockSource,
     known: &[DetectedVolume],
     opts: &CarveOptions,
     progress: &mut dyn FnMut(&ScanProgress),
-    on_found: &mut dyn FnMut(&CarvedFile),
+    files: &mut Vec<CarvedFile>,
     cancel: &CancelToken,
 ) -> (Vec<DetectedVolume>, Result<()>) {
     let mut finder = deep::BootFinder::default();
@@ -74,10 +74,10 @@ pub fn deep_scan(
         opts,
         &mut |pos, data| finder.look_at(pos, data),
         progress,
-        on_found,
+        files,
         cancel,
     );
-    (finder.volumes(src, known), result.map(|_| ()))
+    (finder.volumes(src, known), result)
 }
 
 fn read_prefix(src: &dyn BlockSource, offset: u64, want: usize) -> Result<Vec<u8>> {

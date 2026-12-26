@@ -381,10 +381,11 @@ impl Builder<'_> {
         vec![Run { first, count }]
     }
 
-    fn file_extents(&mut self, raw: &RawEntry, deleted: bool, id: EntryId) -> Vec<Extent> {
+    /// Where the file's data is, and whether that is partly a guess.
+    fn file_extents(&mut self, raw: &RawEntry, deleted: bool, id: EntryId) -> (Vec<Extent>, bool) {
         let size = u64::from(raw.size);
         if size == 0 {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         let needed = size.div_ceil(self.geom.cluster_size);
         let first = raw.first_cluster;
@@ -392,7 +393,7 @@ impl Builder<'_> {
             self.notes.count("file with invalid start cluster", || {
                 format!("'{}' (entry at {id})", raw.name)
             });
-            return Vec::new();
+            return (Vec::new(), false);
         }
         let runs = if deleted {
             let table = self.chains.tables.first().map(|(_, t)| t);
@@ -419,6 +420,8 @@ impl Builder<'_> {
             }
             chain.runs
         };
+        // Going around other files is an assumption about where the rest was written.
+        let guessed = deleted && runs.len() > 1;
         let (extents, clipped) = self.geom.extents(&runs, size);
         if clipped {
             self.notes
@@ -426,7 +429,7 @@ impl Builder<'_> {
                     format!("'{}'", raw.name)
                 });
         }
-        extents
+        (extents, guessed)
     }
 
     fn add_entry(
@@ -469,8 +472,8 @@ impl Builder<'_> {
                 || format!("'{}'", raw.name),
             );
         }
-        let extents = if raw.is_dir {
-            Vec::new()
+        let (extents, guessed) = if raw.is_dir {
+            (Vec::new(), false)
         } else {
             self.file_extents(&raw, deleted, id)
         };
@@ -489,7 +492,7 @@ impl Builder<'_> {
                     EntryState::Active
                 },
                 extents,
-                location_uncertain,
+                location_uncertain: location_uncertain || guessed,
             },
             u64::MAX,
         );
@@ -622,6 +625,16 @@ mod tests {
     }
 
     #[test]
+    fn deleted_file_with_two_matching_places_is_flagged() {
+        let mut v = Volume::new();
+        let real = 65536 + 300;
+        v.cluster(real)[..1500].copy_from_slice(&photo(7));
+        v.cluster(300)[..1500].copy_from_slice(&photo(8));
+        v.deleted(2, 0, b"HOTO1234JPG", 0x20, real, 1500);
+        assert!(!v.read_all()[0].2);
+    }
+
+    #[test]
     fn deleted_folder_past_the_first_65536_clusters_keeps_its_files() {
         let mut v = Volume::new();
         let (dir, file) = (65536 + 500, 131_072 + 600);
@@ -648,6 +661,6 @@ mod tests {
         v.cluster(101)[..512].fill(0xEE);
         v.cluster(102)[..988].copy_from_slice(&content[512..]);
         v.deleted(2, 0, b"PLIT    JPG", 0x20, 100, 1500);
-        assert_eq!(v.read_all(), [("_LIT.JPG".to_string(), content, true)]);
+        assert_eq!(v.read_all(), [("_LIT.JPG".to_string(), content, false)]);
     }
 }

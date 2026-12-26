@@ -48,8 +48,8 @@ pub enum FileStatus {
         /// The filesystem lost track of where these were; filled with zeros.
         missing: u64,
     },
-    /// Every byte was read, but the filesystem did not say for certain where the file was,
-    /// so its content has to be checked by opening it.
+    /// Every byte was read, but where the file lay or ended is partly a guess, so its content
+    /// has to be checked by opening it.
     Unconfirmed,
     /// Could not be recovered.
     Failed { reason: String },
@@ -75,8 +75,7 @@ impl FileStatus {
             .collect::<Vec<_>>()
             .join(", "),
             FileStatus::Unconfirmed => {
-                "its exact place on the drive was erased when it was deleted; open it to check"
-                    .into()
+                "the drive no longer says exactly where it was stored; open it to check".into()
             }
             FileStatus::Failed { reason } => reason.clone(),
         }
@@ -426,7 +425,12 @@ fn status_of(session: &Session, kind: &JobKind) -> FileStatus {
         }
         JobKind::Carved { index } => {
             let c = &session.carved()[index];
-            (session.bad_map().bad_bytes_in(c.offset, c.len), 0, 0, false)
+            (
+                session.bad_map().bad_bytes_in(c.offset, c.len),
+                0,
+                0,
+                !c.exact_length,
+            )
         }
         JobKind::Dir => (0, 0, 0, false),
     };
