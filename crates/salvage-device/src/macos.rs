@@ -75,6 +75,11 @@ pub(crate) fn list_devices() -> Result<Vec<DeviceInfo>> {
     Ok(devices)
 }
 
+/// [`list_devices`] already asks the system's own tool.
+pub(crate) fn confirm_not_system(_dev: &DeviceInfo) -> Result<()> {
+    Ok(())
+}
+
 pub(crate) fn device_signature() -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut names: Vec<_> = ["/dev", "/Volumes"]

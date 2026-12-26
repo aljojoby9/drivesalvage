@@ -1,4 +1,5 @@
-//! Parses the PowerShell `Get-Disk`/`Get-Partition` JSON into [`DeviceInfo`].
+//! Turns what Windows says about disks into [`DeviceInfo`], including the JSON of the
+//! PowerShell `Get-Disk`/`Get-Partition` listing.
 //! Platform independent so it is unit-tested everywhere.
 #![cfg_attr(not(windows), allow(dead_code))]
 
@@ -30,17 +31,17 @@ ConvertTo-Json -InputObject $out -Depth 3 -Compress
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct RawDisk {
-    number: u32,
-    friendly_name: Option<String>,
-    size: Option<u64>,
-    logical_sector_size: Option<u32>,
-    bus_type: Option<String>,
-    is_system: Option<bool>,
-    is_boot: Option<bool>,
+pub(crate) struct RawDisk {
+    pub number: u32,
+    pub friendly_name: Option<String>,
+    pub size: Option<u64>,
+    pub logical_sector_size: Option<u32>,
+    pub bus_type: Option<String>,
+    pub is_system: Option<bool>,
+    pub is_boot: Option<bool>,
     #[serde(default, deserialize_with = "one_or_many")]
-    drive_letters: Vec<String>,
-    removable: Option<bool>,
+    pub drive_letters: Vec<String>,
+    pub removable: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -78,9 +79,35 @@ pub(crate) fn parse_disks(stdout: &[u8]) -> Result<Vec<DeviceInfo>> {
         OneOrMany::Many(v) => v,
         OneOrMany::One(x) => vec![x],
     };
-    let mut devices: Vec<DeviceInfo> = raw.into_iter().filter_map(to_device).collect();
-    devices.sort_by_key(|d| d.id.parse::<u32>().unwrap_or(u32::MAX));
-    Ok(devices)
+    Ok(to_devices(raw))
+}
+
+pub(crate) fn to_devices(mut disks: Vec<RawDisk>) -> Vec<DeviceInfo> {
+    disks.sort_by_key(|d| d.number);
+    disks.into_iter().filter_map(to_device).collect()
+}
+
+/// The words `Get-Disk` uses for the storage bus types of the Windows driver headers.
+pub(crate) fn bus_name(code: i32) -> &'static str {
+    match code {
+        1 => "SCSI",
+        2 => "ATAPI",
+        3 => "ATA",
+        4 => "1394",
+        5 => "SSA",
+        6 => "Fibre Channel",
+        7 => "USB",
+        8 => "RAID",
+        9 => "iSCSI",
+        10 => "SAS",
+        11 => "SATA",
+        12 => "SD",
+        13 => "MMC",
+        15 => "File Backed Virtual",
+        16 => "Storage Spaces",
+        17 => "NVMe",
+        _ => "Unknown",
+    }
 }
 
 fn head(text: &str) -> String {

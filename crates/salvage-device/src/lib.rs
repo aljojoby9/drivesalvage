@@ -42,7 +42,7 @@ pub fn list_devices() -> Result<Vec<DeviceInfo>> {
 }
 
 /// A cheap value that changes when a drive is connected, removed or gets new media.
-/// [`list_devices`] takes seconds on Windows; this takes milliseconds, so it can be polled.
+/// [`list_devices`] can take seconds; this takes milliseconds, so it can be polled.
 pub fn device_signature() -> u64 {
     platform::device_signature()
 }

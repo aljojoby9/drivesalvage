@@ -224,6 +224,8 @@ pub fn repair_device(
                 .into(),
         ));
     }
+    platform::confirm_not_system(dev)?;
+    // Listed last, so that as little time as possible passes before the disk is modified.
     let current = platform::list_devices()?;
     let fresh = confirm_same_device(dev, &current)?;
     let steps = plan_repair(&fresh, action)?;

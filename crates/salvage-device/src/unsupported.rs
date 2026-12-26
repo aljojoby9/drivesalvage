@@ -16,6 +16,10 @@ pub(crate) fn list_devices() -> Result<Vec<DeviceInfo>> {
     unsupported()
 }
 
+pub(crate) fn confirm_not_system(_dev: &DeviceInfo) -> Result<()> {
+    unsupported()
+}
+
 pub(crate) fn device_signature() -> u64 {
     0
 }
