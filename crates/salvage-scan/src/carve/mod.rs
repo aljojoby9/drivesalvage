@@ -56,6 +56,7 @@ fn length_is_a_claim(kind: CarvedKind) -> bool {
             | CarvedKind::Riff
             | CarvedKind::Matroska
             | CarvedKind::Sqlite
+            | CarvedKind::OleCompound
             | CarvedKind::Raf
             | CarvedKind::Psd
     )
@@ -359,7 +360,7 @@ pub(crate) mod test_util {
 
 #[cfg(test)]
 mod tests {
-    use super::test_util::carve_disk;
+    use super::test_util::{carve_disk, carve_one};
 
     /// A one-entry stored ZIP; `whole` = false drops its directory, like a cut-off download.
     fn zip(whole: bool) -> Vec<u8> {
@@ -416,5 +417,29 @@ mod tests {
             .map(|f| (f.offset, f.extension.as_str(), f.exact_length))
             .collect();
         assert_eq!(got, [(0, "mp4", false), (1 << 20, "jpg", true)]);
+    }
+
+    fn mp3(frames: usize) -> Vec<u8> {
+        let mut f = b"ID3\x03\0\0\0\0\0\x0A".to_vec();
+        f.resize(20, 0);
+        for _ in 0..frames {
+            f.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+            f.resize(f.len() + 413, 0x55);
+        }
+        f
+    }
+
+    #[test]
+    fn song_is_complete_only_when_it_stops_where_a_file_ends() {
+        let song = mp3(20);
+        assert_eq!(
+            carve_one(&song),
+            Some(("mp3".into(), song.len() as u64, true))
+        );
+
+        let mut continued_elsewhere = song.clone();
+        continued_elsewhere.resize(song.len() + 2000, 0xAB);
+        let (_, len, exact) = carve_one(&continued_elsewhere).unwrap();
+        assert_eq!((len, exact), (song.len() as u64, false));
     }
 }

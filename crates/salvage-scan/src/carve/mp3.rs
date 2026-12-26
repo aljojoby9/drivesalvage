@@ -3,6 +3,9 @@ use super::Found;
 
 const MIN_FRAMES: u32 = 4;
 const MAX_TAG: u64 = 64 << 20;
+const SECTOR: u64 = 512;
+/// Bytes before the end that must not all be zero for the zeros after it to mean anything.
+const PROOF: usize = 16;
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 struct Frame {
@@ -98,12 +101,27 @@ pub(super) fn validate(r: &mut Reader, off: u64, limit: u64) -> Option<Found> {
     if frames < MIN_FRAMES {
         return None;
     }
-    if pos + 128 <= end && r.bytes(pos, 3).is_some_and(|t| t == b"TAG") {
+    let exact = if pos + 128 <= end && r.bytes(pos, 3).is_some_and(|t| t == b"TAG") {
         pos += 128;
-    }
+        true
+    } else {
+        ends_in_slack(r, pos)
+    };
     Some(Found {
         len: pos - off,
-        exact: false,
+        exact,
         ext: "mp3",
     })
+}
+
+/// True when the music stops exactly where a file ended. MP3 has no end marker, but systems
+/// fill the last sector of a file with zeros. If the song went on elsewhere on the drive,
+/// another file's data would be here instead.
+fn ends_in_slack(r: &mut Reader, pos: u64) -> bool {
+    let used = (pos % SECTOR) as usize;
+    used >= PROOF
+        && r.bytes(pos - used as u64, SECTOR as usize)
+            .is_some_and(|s| {
+                s[used - PROOF..used].iter().any(|&b| b != 0) && s[used..].iter().all(|&b| b == 0)
+            })
 }
