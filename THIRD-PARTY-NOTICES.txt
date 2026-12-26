@@ -3009,50 +3009,6 @@ epaint_default_fonts 0.38.0 ((MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0
     https://github.com/emilk/egui/tree/main/crates/epaint_default_fonts
 ----------------------------------------------------------------------------------------
 
-egui-icons.ttf
-
-A subset of emoji-icon-font.ttf (https://github.com/jslegers/emoji-icon-font),
-containing only the five glyphs that egui exposes as `egui::special_emojis`:
-
-    U+E618  the Android logo
-    U+E61F  the Windows logo
-    U+E624  the GitHub logo
-    U+E625  the word `git`
-    U+F8FF  the Apple logo
-
-No platform font has these, so egui bundles them even when the rest of
-emoji-icon-font.ttf is left out (the `monochrome_emoji_fonts` feature).
-
-Regenerate with:
-
-    pip install fonttools
-    python3 -m fontTools.subset emoji-icon-font.ttf \
-        --unicodes=E618,E61F,E624,E625,F8FF \
-        --no-hinting --desubroutinize \
-        --output-file=egui-icons.ttf
-
-The license is that of emoji-icon-font.ttf: see emoji-icon-font-mit-license.txt.
-
-========================================================================================
-epaint_default_fonts 0.38.0 ((MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0)
-    https://github.com/emilk/egui/tree/main/crates/epaint_default_fonts
-----------------------------------------------------------------------------------------
-
-MIT License
-
-Copyright (c) 2014 John Slegers
-
-Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-
-========================================================================================
-epaint_default_fonts 0.38.0 ((MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0)
-    https://github.com/emilk/egui/tree/main/crates/epaint_default_fonts
-----------------------------------------------------------------------------------------
-
 The work in the Hack project is Copyright 2018 Source Foundry Authors and licensed under the MIT License
 
 The work in the DejaVu project was committed to the public domain.
@@ -3284,6 +3240,50 @@ INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
 DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM OTHER
 DEALINGS IN THE FONT SOFTWARE.
+
+========================================================================================
+epaint_default_fonts 0.38.0 ((MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0)
+    https://github.com/emilk/egui/tree/main/crates/epaint_default_fonts
+----------------------------------------------------------------------------------------
+
+egui-icons.ttf
+
+A subset of emoji-icon-font.ttf (https://github.com/jslegers/emoji-icon-font),
+containing only the five glyphs that egui exposes as `egui::special_emojis`:
+
+    U+E618  the Android logo
+    U+E61F  the Windows logo
+    U+E624  the GitHub logo
+    U+E625  the word `git`
+    U+F8FF  the Apple logo
+
+No platform font has these, so egui bundles them even when the rest of
+emoji-icon-font.ttf is left out (the `monochrome_emoji_fonts` feature).
+
+Regenerate with:
+
+    pip install fonttools
+    python3 -m fontTools.subset emoji-icon-font.ttf \
+        --unicodes=E618,E61F,E624,E625,F8FF \
+        --no-hinting --desubroutinize \
+        --output-file=egui-icons.ttf
+
+The license is that of emoji-icon-font.ttf: see emoji-icon-font-mit-license.txt.
+
+========================================================================================
+epaint_default_fonts 0.38.0 ((MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0)
+    https://github.com/emilk/egui/tree/main/crates/epaint_default_fonts
+----------------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2014 John Slegers
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ========================================================================================
 equivalent 1.0.3 (Apache-2.0 OR MIT)

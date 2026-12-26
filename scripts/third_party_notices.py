@@ -106,14 +106,15 @@ def tidy(text):
 
 def licence_texts(package):
     folder = Path(package["manifest_path"]).parent
-    files = sorted(
-        f for f in folder.rglob("*")
-        if f.is_file() and LICENCE_FILE.search(f.relative_to(folder).as_posix()) and f.suffix != ".rs"
-        # Only ever offered as an alternative to a licence that is accepted above.
-        and "GPL" not in f.name
-        and "tests" not in f.relative_to(folder).parts
-    )
-    return [tidy(f.read_text(encoding="utf-8", errors="replace")) for f in files]
+    # Sorted as text, because Windows and Linux order paths differently.
+    names = sorted(f.relative_to(folder).as_posix() for f in folder.rglob("*") if f.is_file())
+    return [
+        tidy((folder / name).read_text(encoding="utf-8", errors="replace"))
+        for name in names
+        if LICENCE_FILE.search(name) and not name.endswith(".rs") and "tests" not in name.split("/")
+        # Only ever offered as an alternative to a licence that is accepted below.
+        and "GPL" not in name
+    ]
 
 
 def accepted(expression):
