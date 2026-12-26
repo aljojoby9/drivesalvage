@@ -3222,7 +3222,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "salvage-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3236,7 +3236,7 @@ dependencies = [
 
 [[package]]
 name = "salvage-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hex",
  "log",
@@ -3254,7 +3254,7 @@ dependencies = [
 
 [[package]]
 name = "salvage-device"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "log",
@@ -3269,7 +3269,7 @@ dependencies = [
 
 [[package]]
 name = "salvage-fat"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "fatfs",
  "log",
@@ -3279,7 +3279,7 @@ dependencies = [
 
 [[package]]
 name = "salvage-gui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "eframe",
  "env_logger",
@@ -3297,7 +3297,7 @@ dependencies = [
 
 [[package]]
 name = "salvage-io"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "log",
  "serde",
@@ -3307,7 +3307,7 @@ dependencies = [
 
 [[package]]
 name = "salvage-ntfs"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hex",
  "log",
@@ -3320,7 +3320,7 @@ dependencies = [
 
 [[package]]
 name = "salvage-scan"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "crc32fast",
  "log",
