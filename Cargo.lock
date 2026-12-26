@@ -3284,10 +3284,13 @@ dependencies = [
  "eframe",
  "env_logger",
  "fs4",
+ "hex",
  "image",
  "log",
  "rfd",
  "salvage-core",
+ "sha2",
+ "tempfile",
  "windows-sys 0.59.0",
  "winresource",
 ]

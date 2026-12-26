@@ -73,6 +73,10 @@ it tells you exactly which files came back complete.
 6. **Fix the drive (optional).** Run the system's disk check, or erase and reformat.
    This step is the only one that changes the drive.
 
+**Updating:** click **Check for updates** at the bottom left. DriveSalvage downloads the new
+version, checks it, installs it and restarts. It never looks for updates by itself. Versions
+up to 0.3.0 do not have this button; install the next one from the download page.
+
 Logs are in `%LOCALAPPDATA%\DriveSalvage\logs` (Windows) or
 `~/Library/Logs/DriveSalvage` (macOS). *About → Open log folder* opens them.
 

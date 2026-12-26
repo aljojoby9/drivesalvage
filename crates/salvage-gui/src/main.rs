@@ -9,6 +9,7 @@ mod platform;
 mod steps;
 mod tasks;
 mod theme;
+mod update;
 mod widgets;
 
 use eframe::egui;
@@ -16,6 +17,7 @@ use eframe::egui;
 fn main() -> eframe::Result {
     let log_path = logging::init();
     log::info!("DriveSalvage {} starting", env!("CARGO_PKG_VERSION"));
+    update::clean_up();
     // Lets "Open with" and drag-onto-icon open a disk image directly.
     let image_arg = std::env::args_os().nth(1).map(std::path::PathBuf::from);
 

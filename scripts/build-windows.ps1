@@ -34,6 +34,7 @@ if (-not $Version) { $Version = $cargoVersion }
 $Version = $Version -replace '^v', ''
 # The app shows the Cargo version, so a mismatched tag would ship a mislabelled build.
 if ($Version -ne $cargoVersion) { throw "Version $Version does not match Cargo.toml ($cargoVersion); bump Cargo.toml first." }
+if ($env:DRIVESALVAGE_UPDATE_SOURCE) { throw 'DRIVESALVAGE_UPDATE_SOURCE is for rehearse-update.ps1 only; unset it.' }
 Write-Host "Building DriveSalvage $Version"
 
 Invoke-Checked cargo @('build', '--release', '-p', 'salvage-gui', '-p', 'salvage-cli')

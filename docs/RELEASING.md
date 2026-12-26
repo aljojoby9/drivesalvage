@@ -47,7 +47,14 @@
 4. Download the Windows installer from the draft and run, as administrator:
    `.\scripts\smoke-windows.ps1 -Installer <file> -Image fixtures\out\fat32_mbr.img`
 5. Press **Publish release** on GitHub, and send employees to
-   `https://github.com/aljojoby9/drivesalvage/releases/latest`.
+   `https://github.com/aljojoby9/drivesalvage/releases/latest`. From then on, "Check for
+   updates" in the app offers it. The app finds a release by the file names in
+   `SHA256SUMS.txt`, so never rename the files or change that list by hand.
+
+## Testing an update
+
+`.\scripts\rehearse-update.ps1` installs a test copy and lets it update itself from a server
+on the same computer. Run it after changing the updater or the installer.
 
 ## Building locally
 

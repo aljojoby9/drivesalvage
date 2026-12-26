@@ -28,6 +28,11 @@ if [[ "$VERSION" != "$CARGO_VERSION" ]]; then
   exit 1
 fi
 
+if [[ -n "${DRIVESALVAGE_UPDATE_SOURCE:-}" ]]; then
+  echo "error: DRIVESALVAGE_UPDATE_SOURCE is for tests only; unset it" >&2
+  exit 1
+fi
+
 DIST="$ROOT/dist"
 STAGE="$ROOT/target/macos-stage"
 APP="$STAGE/$APP_NAME.app"

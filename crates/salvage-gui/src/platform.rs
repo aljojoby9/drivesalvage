@@ -29,7 +29,17 @@ pub fn log_dir() -> Option<PathBuf> {
     }
 }
 
-/// Opens a file or folder with the default application.
+/// Keeps a command-line tool from flashing a black window.
+pub fn hide_console(_cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        _cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
+/// Opens a file, folder or web address with the default application.
 pub fn open_path(path: &Path) -> io::Result<()> {
     let mut cmd = if cfg!(windows) {
         Command::new("explorer.exe")
@@ -39,12 +49,7 @@ pub fn open_path(path: &Path) -> io::Result<()> {
         Command::new("xdg-open")
     };
     cmd.arg(path);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    hide_console(&mut cmd);
     // explorer.exe reports exit code 1 even on success, so only a failed spawn is an error.
     cmd.spawn().map(|_| ())
 }

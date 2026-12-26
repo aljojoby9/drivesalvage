@@ -25,11 +25,15 @@ itself, because the Windows app runs as administrator.
 | A crafted picture attacks the preview | Size and memory limits, decoded in a separate worker thread |
 | Recovered malware | It is copied like any other file and never opened by DriveSalvage. The computer's antivirus still applies |
 | A fake `powershell.exe` or `diskpart` | System tools are started by full path |
+| A tampered or fake update | The address is fixed in the app and only HTTPS is accepted. The installer must match `SHA256SUMS.txt`, and waits in the app's own folder, where other programs cannot swap it. This is as safe as the download page itself: someone who can publish a release there can also publish an update |
+| An update overwrites lost files or stops a rescue | Updating is refused while a drive or image is open, and the installer never closes another DriveSalvage window |
 | A tampered download | `SHA256SUMS.txt` on the release page. Releases are not signed yet, which is the largest open risk: users must click past a warning. See [RELEASING.md](RELEASING.md) |
 
 ## Privacy
 
-No network access, accounts or telemetry. Logs stay on the computer and can contain drive
+No accounts or telemetry. The app uses the internet only when someone clicks "Check for
+updates": it then asks GitHub for the newest version and sends nothing about the user, the
+computer or their files. GitHub sees the internet address, as with any web page. Logs stay on the computer and can contain drive
 names and file paths, as does the report the command-line tool writes. Treat both as
 confidential.
 

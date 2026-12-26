@@ -16,6 +16,11 @@ env_logger.workspace = true
 log.workspace = true
 fs4 = "1"
 image.workspace = true
+sha2.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

@@ -4,6 +4,7 @@ use crate::error::UserError;
 use crate::steps::{protect, recover, repair, scan, select, source};
 use crate::tasks::{JobError, Task};
 use crate::theme::{self, Palette};
+use crate::update;
 use crate::widgets::{self, callout};
 use eframe::egui::{
     self, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, RichText, Sense, Stroke,
@@ -102,6 +103,7 @@ pub struct App {
     pub select: select::State,
     pub recover: recover::State,
     pub repair: repair::State,
+    pub update: update::State,
 
     opening: Option<Opening>,
     about_open: bool,
@@ -127,6 +129,7 @@ impl App {
             select: select::State::default(),
             recover: recover::State::default(),
             repair: repair::State::default(),
+            update: update::State::default(),
             opening: None,
             about_open: false,
             log_path,
@@ -220,6 +223,7 @@ impl App {
             || self.scan.running()
             || self.recover.running()
             || self.repair.running()
+            || self.update.running()
     }
 
     fn cancel_everything(&mut self) {
@@ -229,6 +233,7 @@ impl App {
         self.protect.cancel();
         self.scan.cancel();
         self.recover.cancel();
+        self.update.cancel();
     }
 
     fn poll_tasks(&mut self) {
@@ -237,6 +242,7 @@ impl App {
         scan::poll(self);
         recover::poll(self);
         repair::poll(self);
+        update::poll(self);
 
         if let Some(opening) = &mut self.opening {
             if let Some(result) = opening.task.poll(|_| {}) {
@@ -259,10 +265,17 @@ impl App {
     // ----- frame -----
 
     fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if self.update.restarting() && !self.allow_close {
+            self.allow_close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
             if self.busy() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                if self.close == CloseState::Running {
+                if self.update.running() {
+                    self.cancel_everything();
+                    self.close = CloseState::Stopping(Instant::now());
+                } else if self.close == CloseState::Running {
                     self.close = CloseState::Confirm;
                 }
             } else {
@@ -499,7 +512,7 @@ impl App {
             self.step = step;
         }
         ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-            ui.label(theme::muted(format!("Version {}", env!("CARGO_PKG_VERSION")), &p).size(12.5));
+            update::footer(self, ui);
         });
     }
 
@@ -548,6 +561,8 @@ impl App {
         if self.about_open {
             self.about(ctx);
         }
+
+        update::modal(self, ctx);
 
         match self.close {
             CloseState::Confirm => self.confirm_close(ctx),

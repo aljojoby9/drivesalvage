@@ -71,3 +71,52 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopico
 ; requires elevation (CreateProcess fails with error 740). The installer is already
 ; elevated, so launch with its token instead of prompting again.
 Filename: "{app}\{#AppExe}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent runascurrentuser
+; "Check for updates" in the app installs silently and expects the app to come back.
+Filename: "{app}\{#AppExe}"; Flags: nowait runascurrentuser; Check: StartedByApp
+
+[UninstallDelete]
+Type: filesandordirs; Name: "{app}\update"
+
+[Code]
+function StartedByApp: Boolean;
+begin
+  Result := ExpandConstant('{param:RESTARTAPP|0}') = '1';
+end;
+
+function InUse(const Path: String): Boolean;
+var
+  Stream: TFileStream;
+begin
+  Result := False;
+  if not FileExists(Path) then
+    Exit;
+  try
+    Stream := TFileStream.Create(Path, fmOpenReadWrite or fmShareExclusive);
+    Stream.Free;
+  except
+    Result := True;
+  end;
+end;
+
+{ Gives the app that started an update time to close. Any other copy may be in the middle of
+  rescuing a drive, so it is never closed by force; the update is given up instead. }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Waited: Integer;
+begin
+  Result := '';
+  if not StartedByApp then
+    Exit;
+  Waited := 0;
+  while InUse(ExpandConstant('{app}\{#AppExe}')) or InUse(ExpandConstant('{app}\drivesalvage-cli.exe')) do
+  begin
+    if Waited >= 15000 then
+    begin
+      Result := 'DriveSalvage is still open in another window, so it was not updated. ' +
+        'Close every DriveSalvage window, then check for updates again.';
+      Exit;
+    end;
+    Sleep(250);
+    Waited := Waited + 250;
+  end;
+end;
