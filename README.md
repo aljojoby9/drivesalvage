@@ -4,7 +4,7 @@ Free file recovery for damaged pen drives, SD cards, HDDs and SSDs on Windows an
 
 DriveSalvage never writes to the drive you are recovering from. It reads the drive,
 optionally makes a sector-by-sector safety copy first, and copies your files to a
-*different* disk, checking every copied file against the original with SHA-256.
+*different* disk, checking every copied file against what was read from the drive with SHA-256.
 Repairing or erasing the drive is a separate, optional last step. It unlocks only after
 your files are safe.
 
@@ -52,7 +52,7 @@ it tells you exactly which files came back complete.
 
 ## Using it
 
-1. **Install.** Windows: run `DriveSalvage-Setup-<version>-x64.exe`. macOS: open the
+1. **Install** from the [latest release](https://github.com/aljojoby9/drivesalvage/releases/latest). Windows: run `DriveSalvage-Setup-<version>-x64.exe`. macOS: open the
    `.dmg` and drag DriveSalvage to Applications.
 2. **Choose source.** Pick the drive, or a disk image you saved earlier. On Windows the
    app runs as administrator, which raw disk access requires. On macOS you are asked for
@@ -89,8 +89,8 @@ finished recovery folder made from it, and it asks you to type the drive's model
 Until releases are code-signed (see [docs/RELEASING.md](docs/RELEASING.md)):
 
 - **Windows** shows "Windows protected your PC". Click **More info → Run anyway**.
-- **macOS** says the app "cannot be opened". Right-click the app, choose **Open**, then
-  **Open** again (or *System Settings → Privacy & Security → Open Anyway*).
+- **macOS** says it could not verify the app. Click **Done**, then open *System Settings →
+  Privacy & Security*, scroll down and click **Open Anyway**.
 
 Signed releases do not show these warnings.
 
