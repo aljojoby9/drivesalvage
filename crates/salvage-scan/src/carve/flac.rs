@@ -17,14 +17,29 @@ fn crc8(data: &[u8]) -> u8 {
     })
 }
 
-fn crc16_step(crc: u16, b: u8) -> u16 {
-    (0..8).fold(crc ^ u16::from(b) << 8, |c, _| {
-        if c & 0x8000 != 0 {
-            c << 1 ^ 0x8005
-        } else {
-            c << 1
+/// CRC-16 of every byte value, so that a frame takes one step per byte instead of eight.
+const CRC16: [u16; 256] = {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = (i as u16) << 8;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 0x8000 != 0 {
+                crc << 1 ^ 0x8005
+            } else {
+                crc << 1
+            };
+            bit += 1;
         }
-    })
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+fn crc16_step(crc: u16, b: u8) -> u16 {
+    crc << 8 ^ CRC16[usize::from((crc >> 8) as u8 ^ b)]
 }
 
 /// Checks a frame header and returns its frame (or first-sample) number.
@@ -78,7 +93,7 @@ fn next_frame(r: &mut Reader, pos: u64, number: u64, end: u64) -> Option<u64> {
     while at < end {
         let tail = r.tail(at)?;
         let n = tail.len().min((end - at) as usize);
-        match tail[..n].iter().position(|&b| b == 0xFF) {
+        match memchr::memchr(0xFF, &tail[..n]) {
             None => at += n as u64,
             Some(k) => {
                 at += k as u64;
@@ -151,4 +166,15 @@ pub(super) fn validate(r: &mut Reader, off: u64, limit: u64) -> Option<Found> {
         exact: tail_end.is_some(),
         ext: "flac",
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::crc16_step;
+
+    #[test]
+    fn crc16_matches_its_published_check_value() {
+        let crc = b"123456789".iter().fold(0, |crc, &b| crc16_step(crc, b));
+        assert_eq!(crc, 0xFEE8);
+    }
 }

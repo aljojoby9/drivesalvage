@@ -9,6 +9,7 @@ salvage-io.workspace = true
 thiserror.workspace = true
 log.workspace = true
 crc32fast = "1"
+memchr = "2"
 
 [dev-dependencies]
 tempfile.workspace = true

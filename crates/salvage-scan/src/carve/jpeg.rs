@@ -75,7 +75,7 @@ fn scan_entropy(r: &mut Reader, mut pos: u64, end: u64) -> Option<u64> {
     while pos < end {
         let tail = r.tail(pos)?;
         let tail = &tail[..tail.len().min((end - pos).min(usize::MAX as u64) as usize)];
-        let ff = tail.iter().position(|&b| b == 0xFF);
+        let ff = memchr::memchr(0xFF, tail);
         let plain = &tail[..ff.unwrap_or(tail.len())];
         if plain.iter().all(|&b| b == 0) {
             zero_run += plain.len() as u64;

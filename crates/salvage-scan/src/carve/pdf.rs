@@ -44,7 +44,7 @@ pub(super) fn validate(r: &mut Reader, off: u64, limit: u64) -> Option<Found> {
     while pos < end {
         let Some(tail) = r.tail(pos) else { break };
         let avail = tail.len().min((end - pos).min(usize::MAX as u64) as usize);
-        let Some(k) = tail[..avail].iter().position(|&b| b == b'%') else {
+        let Some(k) = memchr::memchr(b'%', &tail[..avail]) else {
             pos += avail as u64;
             continue;
         };

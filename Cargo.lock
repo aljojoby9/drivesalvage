@@ -3321,6 +3321,7 @@ version = "0.2.1"
 dependencies = [
  "crc32fast",
  "log",
+ "memchr",
  "salvage-io",
  "tempfile",
  "thiserror 2.0.21",
