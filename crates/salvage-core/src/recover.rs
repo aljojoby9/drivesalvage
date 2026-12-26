@@ -12,10 +12,11 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File, FileTimes};
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, sync_channel};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Machine-readable report, written with the others when a report is asked for.
@@ -141,8 +142,12 @@ const ORPHANED_DIR: &str = "Orphaned files";
 const CARVED_DIR: &str = "Found by deep scan";
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const IO_BUF: usize = 1 << 20;
+/// Buffers for data that is read but not yet written, shared by all files.
+const BUFFERS: usize = 8;
+const BUFFER: usize = 512 << 10;
 /// More parallel flushes than this do not help and would thrash a hard disk.
-const MAX_FINISHERS: usize = 8;
+const MAX_WRITERS: usize = 8;
+const VERIFY_BUF: usize = 256 << 10;
 
 enum JobKind {
     Dir,
@@ -188,32 +193,41 @@ pub(crate) fn run(
     };
     progress(&state.prog);
 
-    // One thread reads the source in order, which is all a struggling drive can take, while
-    // others flush and re-check finished files. Waiting for each flush in turn would take
-    // most of the time when there are many small files.
+    // One thread reads the source, which is all a struggling drive can take, while others
+    // write, flush and re-check. Reading would otherwise wait for every write, and with many
+    // small files, waiting for each flush in turn would take most of the time.
     let workers = std::thread::available_parallelism()
         .map_or(2, |n| n.get())
-        .clamp(2, MAX_FINISHERS);
-    let (job_tx, job_rx) = sync_channel::<Written>(workers * 2);
+        .clamp(2, MAX_WRITERS);
+    let (job_tx, job_rx) = sync_channel::<Incoming>(workers * 2);
     let job_rx = Mutex::new(job_rx);
     let (done_tx, done_rx) = channel::<(usize, std::result::Result<RecoveredFile, Failure>)>();
+    let (empty_tx, empty_rx) = channel::<Vec<u8>>();
+    for _ in 0..BUFFERS {
+        // The receiver is in this function, so this cannot fail.
+        let _ = empty_tx.send(Vec::new());
+    }
     let mut results: Vec<(usize, RecoveredFile)> = Vec::with_capacity(jobs.len());
     let mut aborted_reason: Option<String> = None;
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            let done_tx = done_tx.clone();
+            let (done_tx, empty_tx) = (done_tx.clone(), empty_tx.clone());
             let job_rx = &job_rx;
-            scope.spawn(move || loop {
-                let next = job_rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                let Ok(written) = next else { break };
-                let index = written.index;
-                if done_tx.send((index, finish_file(written))).is_err() {
-                    break;
+            scope.spawn(move || {
+                let mut scratch = vec![0u8; VERIFY_BUF];
+                loop {
+                    let next = job_rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok(incoming) = next else { break };
+                    let index = incoming.index;
+                    let outcome = save_file(incoming, &empty_tx, &mut scratch);
+                    if done_tx.send((index, outcome)).is_err() {
+                        break;
+                    }
                 }
             });
         }
-        drop(done_tx);
+        drop((done_tx, empty_tx));
 
         let mut settle = |index: usize,
                           outcome: std::result::Result<RecoveredFile, Failure>,
@@ -239,28 +253,45 @@ pub(crate) fn run(
             results.push((index, file));
         };
 
-        for (index, job) in jobs.iter().enumerate() {
+        for job in jobs.iter().filter(|j| matches!(j.kind, JobKind::Dir)) {
+            let target = run_dir.join(&job.rel_path);
+            if let Err(e) = fs::create_dir_all(&target) {
+                log::warn!("cannot create folder {}: {e}", target.display());
+            }
+        }
+        for index in reading_order(session, &jobs) {
+            let job = &jobs[index];
             if cancel.is_cancelled() {
                 aborted_reason.get_or_insert("Cancelled by user".to_string());
             }
             if aborted_reason.is_some() {
                 break;
             }
-            let target = run_dir.join(&job.rel_path);
-            if let JobKind::Dir = job.kind {
-                if let Err(e) = fs::create_dir_all(&target) {
-                    log::warn!("cannot create folder {}: {e}", target.display());
-                }
-                continue;
-            }
             state.prog.current = job.source.clone();
             state.emit(progress, false);
-            match write_file(session, index, job, &target, &mut state, progress, cancel) {
-                Ok(written) => {
-                    // The workers outlive this loop, so the channel cannot be closed here.
-                    let _ = job_tx.send(written);
+            let (pieces_tx, pieces_rx) = channel();
+            let failed = Arc::new(AtomicBool::new(false));
+            // The workers outlive this loop, so the channel cannot be closed here.
+            let _ = job_tx.send(Incoming {
+                index,
+                target: run_dir.join(&job.rel_path),
+                modified: job.modified,
+                pieces: pieces_rx,
+                failed: failed.clone(),
+            });
+            let pipe = Pipe {
+                empty: &empty_rx,
+                pieces: pieces_tx,
+                failed,
+            };
+            match read_file(session, job, pipe, &mut state, progress, cancel) {
+                Some(Failure::Cancelled) => {
+                    aborted_reason.get_or_insert("Cancelled by user".to_string());
                 }
-                Err(e) => settle(index, Err(e), &mut state, &mut aborted_reason),
+                Some(Failure::SourceLost) => {
+                    aborted_reason.get_or_insert(SalvageError::Disconnected.to_string());
+                }
+                _ => {}
             }
             while let Ok((index, outcome)) = done_rx.try_recv() {
                 settle(index, outcome, &mut state, &mut aborted_reason);
@@ -313,6 +344,7 @@ impl RunState {
     }
 }
 
+#[derive(Debug, Clone)]
 enum Failure {
     Cancelled,
     DestinationFull(String),
@@ -331,49 +363,71 @@ fn failed(job: &Job, reason: String) -> RecoveredFile {
     }
 }
 
-/// A file whose bytes are written but not yet flushed and verified.
-struct Written {
-    index: usize,
-    file: File,
-    target: PathBuf,
-    hash: String,
-    modified: Option<i64>,
-    result: RecoveredFile,
+/// Files in the order they lie on the drive, so that a hard disk does not have to seek back
+/// and forth between them.
+fn reading_order(session: &Session, jobs: &[Job]) -> Vec<usize> {
+    let position = |i: &usize| match jobs[*i].kind {
+        JobKind::File { volume, id } => {
+            let v = &session.volumes[volume];
+            let start = v.entry(id).and_then(|e| e.extents.first());
+            v.detected.offset + start.map_or(0, |x| x.offset)
+        }
+        JobKind::Carved { index } => session.carved()[index].offset,
+        JobKind::Dir => 0,
+    };
+    let mut order: Vec<usize> = (0..jobs.len())
+        .filter(|&i| !matches!(jobs[i].kind, JobKind::Dir))
+        .collect();
+    order.sort_by_cached_key(position);
+    order
 }
 
-fn write_file(
-    session: &Session,
+/// A file on its way from the reading thread to the one that writes it.
+struct Incoming {
     index: usize,
+    target: PathBuf,
+    modified: Option<i64>,
+    pieces: Receiver<Piece>,
+    /// Set when the file cannot be written, so that nobody goes on reading it.
+    failed: Arc<AtomicBool>,
+}
+
+/// The reading side of an [`Incoming`].
+struct Pipe<'a> {
+    empty: &'a Receiver<Vec<u8>>,
+    pieces: Sender<Piece>,
+    failed: Arc<AtomicBool>,
+}
+
+enum Piece {
+    Data(Vec<u8>),
+    /// Everything was read. Size and hash are filled in by the writer.
+    Whole(Box<RecoveredFile>),
+    Abandoned(Failure),
+}
+
+/// Reads one file into `pipe` and says how it ended. The writing thread reports the outcome.
+fn read_file(
+    session: &Session,
     job: &Job,
-    target: &Path,
+    pipe: Pipe,
     state: &mut RunState,
     progress: &mut dyn FnMut(&RecoveryProgress),
     cancel: &CancelToken,
-) -> std::result::Result<Written, Failure> {
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|e| dest_failure(&e, parent))?;
-    }
-    let file = File::options()
-        .write(true)
-        .create_new(true)
-        .open(target)
-        .map_err(|e| dest_failure(&e, target))?;
-
+) -> Option<Failure> {
     let bytes_before = state.prog.bytes_done;
-    let mut writer = VerifyingWriter {
-        inner: BufWriter::with_capacity(IO_BUF, file),
-        hasher: Sha256::new(),
-        written: 0,
-        dest_error: None,
+    let mut feeder = Feeder {
+        buf: None,
+        pipe,
         on_bytes: &mut |n| {
             state.prog.bytes_done += n;
             state.emit(progress, false);
         },
     };
-    let read_result = match &job.kind {
+    let read = match &job.kind {
         JobKind::File { volume, id } => match session.volumes[*volume].reader.as_ref() {
             Some(reader) => {
-                crate::session::guarded(|| reader.read_file(*id, &mut writer, cancel)).map(|_| ())
+                crate::session::guarded(|| reader.read_file(*id, &mut feeder, cancel)).map(|_| ())
             }
             None => Err(SalvageError::Other("volume is not mounted".into())),
         },
@@ -383,45 +437,32 @@ fn write_file(
                 session.source().as_ref(),
                 c.offset,
                 c.len,
-                &mut writer,
+                &mut feeder,
                 cancel,
             )
         }
         JobKind::Dir => Ok(()),
     };
-    let (written, hash, dest_error, finish) = writer.finish();
-    // Keep the progress total consistent even when a reader wrote less than announced.
-    state.prog.bytes_done = bytes_before + job.size;
-
-    let outcome = match (read_result, dest_error) {
-        (_, Some(e)) => Err(dest_failure(&e, target)),
-        (Err(SalvageError::Cancelled), _) => Err(Failure::Cancelled),
-        (Err(_), _) if session.check_connected().is_err() => Err(Failure::SourceLost),
-        (Err(e), _) => Err(Failure::File(e.to_string())),
-        (Ok(()), None) => finish.map_err(|e| dest_failure(&e, target)),
+    let failure = match read {
+        Ok(()) => None,
+        Err(SalvageError::Cancelled) => Some(Failure::Cancelled),
+        Err(_) if session.check_connected().is_err() => Some(Failure::SourceLost),
+        Err(e) => Some(Failure::File(e.to_string())),
     };
-    let file = match outcome {
-        Ok(file) => file,
-        Err(f) => {
-            remove_partial(target);
-            return Err(f);
-        }
-    };
-    Ok(Written {
-        index,
-        file,
-        target: target.to_path_buf(),
-        modified: job.modified,
-        result: RecoveredFile {
+    feeder.finish(match &failure {
+        None => Piece::Whole(Box::new(RecoveredFile {
             source: job.source.clone(),
-            dest: Some(target.to_path_buf()),
-            size: written,
-            sha256: Some(hash.clone()),
+            dest: None,
+            size: 0,
+            sha256: None,
             state: job.state,
             status: status_of(session, &job.kind),
-        },
-        hash,
-    })
+        })),
+        Some(f) => Piece::Abandoned(f.clone()),
+    });
+    // Keep the progress total consistent even when a reader wrote less than announced.
+    state.prog.bytes_done = bytes_before + job.size;
+    failure
 }
 
 fn status_of(session: &Session, kind: &JobKind) -> FileStatus {
@@ -461,24 +502,76 @@ fn status_of(session: &Session, kind: &JobKind) -> FileStatus {
     }
 }
 
-/// Makes a written file durable and proves that the copy holds what was read.
-fn finish_file(w: Written) -> std::result::Result<RecoveredFile, Failure> {
-    let target = &w.target;
-    let on_disk = set_mtime(&w.file, w.modified)
-        .and_then(|()| w.file.sync_all())
-        .and_then(|()| {
-            drop(w.file);
-            hash_file(target)
-        });
-    let failure = match on_disk {
-        Ok(h) if h == w.hash => return Ok(w.result),
-        Ok(_) => Failure::File(
-            "verification failed: the copy on the destination differs from what was read".into(),
-        ),
-        Err(e) => dest_failure(&e, target),
-    };
-    remove_partial(target);
-    Err(failure)
+/// Writes a file as its pieces arrive, makes it durable and proves that the copy holds what
+/// was read. Takes every piece even after a failure, because the buffers are needed again.
+fn save_file(
+    incoming: Incoming,
+    empty: &Sender<Vec<u8>>,
+    scratch: &mut [u8],
+) -> std::result::Result<RecoveredFile, Failure> {
+    let target = &incoming.target;
+    let created = target
+        .parent()
+        .map_or(Ok(()), fs::create_dir_all)
+        .and_then(|()| File::options().write(true).create_new(true).open(target));
+    let exists = created.is_ok();
+    let mut file = created.map_err(|e| dest_failure(&e, target));
+    let mut hasher = Sha256::new();
+    let mut size = 0u64;
+    let mut end = Piece::Abandoned(Failure::File("reading stopped unexpectedly".into()));
+    for piece in &incoming.pieces {
+        let Piece::Data(mut data) = piece else {
+            end = piece;
+            break;
+        };
+        if let Ok(f) = &mut file {
+            match f.write_all(&data) {
+                Ok(()) => {
+                    hasher.update(&data);
+                    size += data.len() as u64;
+                }
+                Err(e) => file = Err(dest_failure(&e, target)),
+            }
+        }
+        if file.is_err() {
+            incoming.failed.store(true, Ordering::Relaxed);
+        }
+        data.clear();
+        // Fails only when reading is over and no more buffers are needed.
+        let _ = empty.send(data);
+    }
+
+    let outcome = file.and_then(|file| {
+        let result = match end {
+            Piece::Whole(result) => *result,
+            Piece::Abandoned(why) => return Err(why),
+            Piece::Data(_) => unreachable!("data never ends a file"),
+        };
+        let hash = hex::encode(hasher.finalize());
+        let on_disk = set_mtime(&file, incoming.modified)
+            .and_then(|()| file.sync_all())
+            .and_then(|()| {
+                drop(file);
+                hash_file(target, scratch)
+            })
+            .map_err(|e| dest_failure(&e, target))?;
+        if on_disk != hash {
+            return Err(Failure::File(
+                "verification failed: the copy on the destination differs from what was read"
+                    .into(),
+            ));
+        }
+        Ok(RecoveredFile {
+            dest: Some(target.clone()),
+            size,
+            sha256: Some(hash),
+            ..result
+        })
+    });
+    if outcome.is_err() && exists {
+        remove_partial(target);
+    }
+    outcome
 }
 
 fn dest_failure(e: &io::Error, path: &Path) -> Failure {
@@ -533,12 +626,11 @@ pub(crate) fn copy_range(
     Ok(())
 }
 
-fn hash_file(path: &Path) -> io::Result<String> {
+fn hash_file(path: &Path, buf: &mut [u8]) -> io::Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; IO_BUF];
     loop {
-        let n = file.read(&mut buf)?;
+        let n = file.read(buf)?;
         if n == 0 {
             break;
         }
@@ -547,44 +639,52 @@ fn hash_file(path: &Path) -> io::Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Hashes everything on its way to disk and remembers destination write errors, so a
-/// failing destination can be told apart from a failing source.
-struct VerifyingWriter<'a> {
-    inner: BufWriter<File>,
-    hasher: Sha256,
-    written: u64,
-    dest_error: Option<io::Error>,
+/// Collects what a reader writes into buffers and passes full ones to the writing thread.
+struct Feeder<'a> {
+    buf: Option<Vec<u8>>,
+    pipe: Pipe<'a>,
     on_bytes: &'a mut dyn FnMut(u64),
 }
 
-impl VerifyingWriter<'_> {
-    fn finish(self) -> (u64, String, Option<io::Error>, io::Result<File>) {
-        let hash = hex::encode(self.hasher.finalize());
-        let file = self.inner.into_inner().map_err(|e| e.into_error());
-        (self.written, hash, self.dest_error, file)
+impl Feeder<'_> {
+    fn finish(self, end: Piece) {
+        // Sending fails only if the writing thread panicked, which ends the whole run.
+        if let Some(rest) = self.buf {
+            let _ = self.pipe.pieces.send(Piece::Data(rest));
+        }
+        let _ = self.pipe.pieces.send(end);
     }
 }
 
-impl Write for VerifyingWriter<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match self.inner.write(buf) {
-            Ok(n) => {
-                self.hasher.update(&buf[..n]);
-                self.written += n as u64;
-                (self.on_bytes)(n as u64);
-                Ok(n)
-            }
-            Err(e) => {
-                let kind = e.kind();
-                let msg = e.to_string();
-                self.dest_error = Some(e);
-                Err(io::Error::new(kind, msg))
-            }
+impl Write for Feeder<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.pipe.failed.load(Ordering::Relaxed) {
+            return Err(io::Error::other("the destination cannot be written"));
         }
+        let stopped = || io::Error::other("writing stopped unexpectedly");
+        let mut buf = match self.buf.take() {
+            Some(buf) => buf,
+            None => self.pipe.empty.recv().map_err(|_| stopped())?,
+        };
+        let n = data.len().min(BUFFER - buf.len());
+        if buf.capacity() < BUFFER {
+            buf.reserve_exact(BUFFER - buf.len());
+        }
+        buf.extend_from_slice(&data[..n]);
+        if buf.len() == BUFFER {
+            self.pipe
+                .pieces
+                .send(Piece::Data(buf))
+                .map_err(|_| stopped())?;
+        } else {
+            self.buf = Some(buf);
+        }
+        (self.on_bytes)(n as u64);
+        Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
+        Ok(())
     }
 }
 
@@ -743,4 +843,61 @@ fn entry_rel_path(vol: &MountedVolume, id: EntryId, opts: &RecoverOptions) -> Pa
         rel.push(sanitize_component(&last.name));
     }
     rel
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_that_cannot_be_written_does_not_hold_up_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("file");
+        fs::write(&blocker, b"x").unwrap();
+        let (empty_tx, empty) = channel();
+        for _ in 0..2 {
+            empty_tx.send(Vec::new()).unwrap();
+        }
+        let (pieces, incoming) = channel();
+        let failed = Arc::new(AtomicBool::new(false));
+        let job = Incoming {
+            index: 0,
+            target: blocker.join("child.jpg"),
+            modified: None,
+            pieces: incoming,
+            failed: failed.clone(),
+        };
+        let writer = std::thread::spawn(move || save_file(job, &empty_tx, &mut [0; 512]));
+        let mut feeder = Feeder {
+            buf: None,
+            pipe: Pipe {
+                empty: &empty,
+                pieces,
+                failed,
+            },
+            on_bytes: &mut |_| {},
+        };
+        // Far more than the buffers hold: this ends only if they come back.
+        let mut data = io::repeat(7).take(64 * BUFFER as u64);
+        assert!(io::copy(&mut data, &mut feeder).is_err());
+        feeder.finish(Piece::Abandoned(Failure::File("reading stopped".into())));
+        let Err(Failure::File(why)) = writer.join().unwrap() else {
+            panic!("must fail");
+        };
+        assert!(why.starts_with("cannot write"), "{why}");
+        assert_eq!(empty.iter().count(), 2);
+        assert_eq!(fs::read(&blocker).unwrap(), b"x");
+    }
+
+    #[test]
+    fn a_full_destination_is_told_apart_from_other_errors() {
+        let full = io::Error::from_raw_os_error(if cfg!(windows) { 112 } else { 28 });
+        let path = Path::new("a.jpg");
+        assert!(matches!(
+            dest_failure(&full, path),
+            Failure::DestinationFull(_)
+        ));
+        let denied = io::ErrorKind::PermissionDenied.into();
+        assert!(matches!(dest_failure(&denied, path), Failure::File(_)));
+    }
 }
