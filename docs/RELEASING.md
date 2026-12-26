@@ -2,9 +2,7 @@
 
 ## One-time setup
 
-1. **Give DriveSalvage its own repository.** The GitHub workflows in `.github/workflows`
-   only run when this folder is the root of a repository.
-2. **Code-signing certificates** (optional but strongly recommended; without them users
+1. **Code-signing certificates** (optional but strongly recommended; without them users
    see security warnings, as described in the README):
 
    | Platform | What to buy | Approx. cost |
@@ -16,7 +14,7 @@
    to a `.pfx`. If you buy one, replace the `signtool` call in
    `scripts/build-windows.ps1` with the vendor's signing tool.
 
-3. **Repository secrets** (*Settings → Secrets and variables → Actions*). Any that are
+2. **Repository secrets** (*Settings → Secrets and variables → Actions*). Any that are
    missing simply produce an unsigned build:
 
    | Secret | Value |
@@ -39,13 +37,17 @@
    green.
 2. Tag and push: `git tag v1.2.0 && git push origin v1.2.0`. The build scripts refuse a
    tag that does not match `Cargo.toml`.
-3. The **Release** workflow builds, signs and notarizes:
+3. The **Package** workflow builds, signs and notarizes:
    - `DriveSalvage-Setup-1.2.0-x64.exe`
    - `DriveSalvage-1.2.0-macOS-universal.dmg` (Intel and Apple silicon)
    - `SHA256SUMS.txt`
 
-   It publishes them as a GitHub release. Link employees to the release page, or copy the
-   files to your intranet download page.
+   It installs each package on a clean machine, recovers files with it, and only then
+   attaches the files to a **draft** release that nobody else can see.
+4. Download the Windows installer from the draft and run, as administrator:
+   `.\scripts\smoke-windows.ps1 -Installer <file> -Image fixtures\out\fat32_mbr.img`
+5. Press **Publish release** on GitHub, and send employees to
+   `https://github.com/aljojoby9/drivesalvage/releases/latest`.
 
 ## Building locally
 
@@ -56,9 +58,6 @@
 
 ## Before announcing a release
 
-- CI is green: lint and tests on Windows and macOS, plus the recovery acceptance tests on
-  generated disk images.
+- **CI** and **Package** are both green for the tagged commit.
 - On a spare USB stick, on both platforms: image it, scan, recover a few files, and
-  open them.
-- Install over the previous version to confirm upgrades work. The installer's `AppId` in
-  `packaging/windows/DriveSalvage.iss` must never change.
+  open them. Automated tests only use virtual disks.

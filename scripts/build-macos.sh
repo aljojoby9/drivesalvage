@@ -98,7 +98,12 @@ if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
   codesign --verify --strict --verbose=2 "$APP"
   SIGNED=1
 else
-  echo "WARNING: APPLE_SIGNING_IDENTITY not set - the app will be UNSIGNED." >&2
+  # Without any signature over the bundle, Apple silicon reports a downloaded app as
+  # "damaged" and offers no way to open it. An ad-hoc signature gives the ordinary
+  # "could not verify" warning, which users can override.
+  codesign --force --deep --sign - "$APP"
+  codesign --verify --deep --strict "$APP"
+  echo "WARNING: APPLE_SIGNING_IDENTITY not set - the app is only ad-hoc signed." >&2
   echo "         Gatekeeper will block it until users choose Open Anyway." >&2
 fi
 
@@ -122,7 +127,7 @@ if [[ $SIGNED -eq 1 && -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${AP
   xcrun stapler validate "$DMG"
 else
   echo "WARNING: dmg is NOT notarized (needs APPLE_SIGNING_IDENTITY plus APPLE_ID, APPLE_TEAM_ID," >&2
-  echo "         APPLE_APP_PASSWORD). Users must right-click > Open the first time." >&2
+  echo "         APPLE_APP_PASSWORD). Users must choose Open Anyway the first time." >&2
 fi
 
 echo "==> Done: $DMG"

@@ -1,6 +1,8 @@
 ; Build: ISCC /DAppVersion=1.2.3 packaging\windows\DriveSalvage.iss
 ; Optional defines: /DSourceRoot=<repo root>  /DBinDir=<dir holding the release exes>
 ;                   /DOutputDir=<output dir>
+;                   /DRehearsal  per-user copy with its own identity, for
+;                                scripts\rehearse-windows.ps1; never ship it
 ; Signing is done by scripts\build-windows.ps1 on the finished installer.
 
 #ifndef AppVersion
@@ -16,12 +18,20 @@
   #define OutputDir SourceRoot + "\dist"
 #endif
 
-#define AppName "DriveSalvage"
+#ifdef Rehearsal
+  #define AppName "DriveSalvage rehearsal"
+  #define ProductId "{{0D5A17E5-3C52-4B0E-9F0B-7E57A9900001}"
+  #define Privileges "lowest"
+#else
+  #define AppName "DriveSalvage"
+  ; Never change ProductId: it is how upgrades and the uninstaller find this product.
+  #define ProductId "{{03E69E6A-80CF-4CEB-9B30-C60163B78BE9}"
+  #define Privileges "admin"
+#endif
 #define AppExe "DriveSalvage.exe"
 
 [Setup]
-; Never change AppId: it is how upgrades and the uninstaller find this product.
-AppId={{03E69E6A-80CF-4CEB-9B30-C60163B78BE9}
+AppId={#ProductId}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
@@ -29,7 +39,7 @@ AppPublisher=DriveSalvage contributors
 DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
-PrivilegesRequired=admin
+PrivilegesRequired={#Privileges}
 ; x64 only for now; an arm64 build would need its own target triple and a second installer.
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible

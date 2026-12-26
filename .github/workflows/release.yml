@@ -1,10 +1,13 @@
-name: Release
+name: Package
 
-# Push a tag such as v1.2.0 to build, sign (when secrets are configured) and publish
-# the Windows installer and the macOS disk image as a GitHub release.
+# Builds the Windows installer and the macOS disk image (signed when secrets are configured),
+# then installs and uses each one. Every push to main does this, so packaging problems show
+# up before a release. A tag such as v1.2.0 also creates a draft GitHub release.
 on:
   push:
+    branches: [main]
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -29,12 +32,23 @@ jobs:
         env:
           WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
           WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
-        run: ./scripts/build-windows.ps1 -Version "${{ github.ref_name }}"
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: ./scripts/build-windows.ps1 -Version $env:VERSION
       - uses: actions/upload-artifact@v4
         with:
           name: windows
           path: dist/*.exe
           if-no-files-found: error
+      - name: Install it and recover files with it
+        shell: powershell
+        run: |
+          $installer = (Get-Item dist\*.exe).FullName
+          .\scripts\smoke-windows.ps1 -Installer $installer -WorkDir "$env:RUNNER_TEMP\smoke" -Uninstall
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-screenshots
+          path: ${{ runner.temp }}/smoke/*.png
 
   macos:
     runs-on: macos-latest
@@ -53,31 +67,42 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-        run: bash scripts/build-macos.sh "${{ github.ref_name }}"
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: bash scripts/build-macos.sh "$VERSION"
       - uses: actions/upload-artifact@v4
         with:
           name: macos
           path: dist/*.dmg
           if-no-files-found: error
+      - name: Install it and recover files with it
+        run: bash scripts/smoke-macos.sh dist/*.dmg "$RUNNER_TEMP/smoke"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-screenshots
+          path: ${{ runner.temp }}/smoke/*.png
 
-  publish:
+  draft-release:
+    if: github.ref_type == 'tag'
     needs: [windows, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
+          pattern: "{windows,macos}"
           path: dist
           merge-multiple: true
       - name: Checksums
         working-directory: dist
         run: sha256sum * > SHA256SUMS.txt
-      - name: Publish release
+      - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: >
-          gh release create "${{ github.ref_name }}" dist/*
-          --repo "${{ github.repository }}"
-          --title "DriveSalvage ${{ github.ref_name }}"
-          --generate-notes
+          gh release create "$GITHUB_REF_NAME" dist/*
+          --draft --verify-tag
+          --title "DriveSalvage ${GITHUB_REF_NAME#v}"
+          --notes-file .github/release-notes.md
