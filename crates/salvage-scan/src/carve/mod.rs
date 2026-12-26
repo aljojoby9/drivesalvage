@@ -22,13 +22,12 @@ mod taken;
 mod tiff;
 mod zip;
 
-use crate::cache::CachedSource;
 use crate::progress::Throttle;
+use crate::read_ahead::{with_read_ahead, ReadAhead, BLOCK};
 use reader::Reader;
 use salvage_io::model::{CarveOptions, CarvedFile, CarvedKind, ScanProgress};
-use salvage_io::{BlockSource, CancelToken, Result, SalvageError};
+use salvage_io::{BlockSource, ByteRange, CancelToken, Result, SalvageError};
 
-const CHUNK: usize = 4 << 20;
 /// Bytes past a candidate that the quick signature checks may look at.
 const LOOKAHEAD: usize = 64;
 
@@ -176,6 +175,12 @@ fn validate(
     }
 }
 
+/// Where to go on if `pos` lies in one of the areas to skip.
+fn skip_from(skip: &[ByteRange], pos: u64) -> Option<u64> {
+    let i = skip.partition_point(|r| r.end() <= pos);
+    skip.get(i).filter(|r| r.start <= pos).map(|r| r.end())
+}
+
 fn align_up(v: u64, a: u64) -> u64 {
     v.div_ceil(a).saturating_mul(a)
 }
@@ -191,12 +196,23 @@ pub(crate) fn carve_with(
     results: &mut Vec<CarvedFile>,
     cancel: &CancelToken,
 ) -> Result<()> {
-    let cached = CachedSource::new(src);
-    let src: &dyn BlockSource = &cached;
+    with_read_ahead(src, &opts.skip, |src| {
+        carve_blocks(src, opts, on_data, progress, results, cancel)
+    })
+}
+
+fn carve_blocks(
+    src: &ReadAhead,
+    opts: &CarveOptions,
+    on_data: &mut dyn FnMut(u64, &[u8]),
+    progress: &mut dyn FnMut(&ScanProgress),
+    results: &mut Vec<CarvedFile>,
+    cancel: &CancelToken,
+) -> Result<()> {
     let total = src.len();
     let align = match opts.alignment {
         0 => 512,
-        a => (a as u64).min(CHUNK as u64),
+        a => u64::from(a).min(BLOCK),
     };
     let max_len = if opts.max_file_len == 0 {
         u64::MAX
@@ -214,8 +230,6 @@ pub(crate) fn carve_with(
         }
     }
 
-    let chunk = ((CHUNK as u64 / align).max(1) * align) as usize;
-    let mut buf = vec![0u8; chunk + LOOKAHEAD];
     let mut reader = Reader::new(src, cancel);
     let mut memo = Memo::default();
     let mut throttle = Throttle::new();
@@ -223,30 +237,54 @@ pub(crate) fn carve_with(
     // The claimed file being looked through: its index in `results` and where it ends.
     let mut claimed: Option<(usize, u64)> = None;
 
+    // Progress counts only what is searched, or the time estimate would jump.
+    let to_search = total.saturating_sub(opts.skip.iter().map(|r| r.len).sum());
+    let mut skipped = 0u64;
+
     progress(&ScanProgress {
         position: 0,
-        total,
+        total: to_search,
         found: 0,
     });
     while pos < total {
         if cancel.is_cancelled() {
             return Err(SalvageError::Cancelled);
         }
-        let want = (total - pos).min((chunk + LOOKAHEAD) as u64) as usize;
-        src.read_exact_at(pos, &mut buf[..want])
+        if let Some(end) = skip_from(&opts.skip, pos) {
+            let next = align_up(end, align);
+            skipped += next - pos;
+            pos = next;
+            continue;
+        }
+        let block = src
+            .scan_block(pos / BLOCK)
             .map_err(|source| SalvageError::IoAt {
                 offset: pos,
                 source,
             })?;
-        let window_end = pos + want.min(chunk) as u64;
-        on_data(pos, &buf[..want.min(chunk)]);
+        let block_start = pos - pos % BLOCK;
+        let block_end = block_start + block.len() as u64;
+        on_data(pos, &block[(pos - block_start) as usize..]);
 
+        let next_skip = opts.skip.partition_point(|r| r.end() <= pos);
+        let stop = opts
+            .skip
+            .get(next_skip)
+            .map_or(block_end, |r| r.start.min(block_end));
         let mut q = pos;
-        while q < window_end {
-            let i = (q - pos) as usize;
-            let mask = table[buf[i] as usize];
+        while q < stop {
+            let i = (q - block_start) as usize;
+            let mask = table[block[i] as usize];
             if mask != 0 {
-                let window = &buf[i..want];
+                let mut window = &block[i..];
+                let mut head = [0u8; LOOKAHEAD];
+                if window.len() < LOOKAHEAD && block_end < total {
+                    let n = (total - q).min(LOOKAHEAD as u64) as usize;
+                    if let Some(bytes) = reader.bytes(q, n) {
+                        head[..n].copy_from_slice(bytes);
+                        window = &head[..n];
+                    }
+                }
                 let limit = (total - q).min(max_len);
                 let hit = KINDS
                     .iter()
@@ -309,15 +347,15 @@ pub(crate) fn carve_with(
         pos = q;
         if throttle.due() {
             progress(&ScanProgress {
-                position: pos.min(total),
-                total,
+                position: pos.saturating_sub(skipped).min(to_search),
+                total: to_search,
                 found: results.len() as u64,
             });
         }
     }
     progress(&ScanProgress {
-        position: total,
-        total,
+        position: to_search,
+        total: to_search,
         found: results.len() as u64,
     });
     Ok(())
@@ -361,6 +399,8 @@ pub(crate) mod test_util {
 #[cfg(test)]
 mod tests {
     use super::test_util::{carve_disk, carve_one};
+    use super::*;
+    use salvage_io::MemorySource;
 
     /// A one-entry stored ZIP; `whole` = false drops its directory, like a cut-off download.
     fn zip(whole: bool) -> Vec<u8> {
@@ -417,6 +457,30 @@ mod tests {
             .map(|f| (f.offset, f.extension.as_str(), f.exact_length))
             .collect();
         assert_eq!(got, [(0, "mp4", false), (1 << 20, "jpg", true)]);
+    }
+
+    #[test]
+    fn files_are_found_around_skipped_areas_but_not_in_them() {
+        let mut disk = vec![0u8; 12 << 20];
+        let photo = jpeg(300_000);
+        for at in [0, 3 << 20, 8 << 20, 11 << 20] {
+            disk[at..at + photo.len()].copy_from_slice(&photo);
+        }
+        let opts = CarveOptions {
+            skip: vec![ByteRange {
+                start: (3 << 20) - 1000,
+                len: (6 << 20) + 1007,
+            }],
+            ..Default::default()
+        };
+        let src = MemorySource::new(disk, "test");
+        let mut last = None;
+        let found = carve(&src, &opts, &mut |p| last = Some(*p), &CancelToken::new()).unwrap();
+        let at: Vec<u64> = found.iter().map(|f| f.offset).collect();
+        assert_eq!(at, [0, 11 << 20]);
+        let last = last.unwrap();
+        assert_eq!(last.total, (6 << 20) - 1007);
+        assert_eq!(last.position, last.total);
     }
 
     fn mp3(frames: usize) -> Vec<u8> {

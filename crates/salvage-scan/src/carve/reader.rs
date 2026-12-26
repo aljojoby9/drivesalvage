@@ -1,4 +1,5 @@
-use salvage_io::{BlockSource, CancelToken};
+use crate::read_ahead::{Block, ReadAhead, BLOCK};
+use salvage_io::CancelToken;
 use std::io;
 
 const CAP: usize = 128 << 10;
@@ -9,24 +10,21 @@ const CAP: usize = 128 << 10;
 /// read what it needs (end of source, I/O error, cancellation) simply rejects the
 /// candidate. The first I/O error is kept so the caller can surface it.
 pub(super) struct Reader<'a> {
-    src: &'a dyn BlockSource,
+    src: &'a ReadAhead<'a>,
     cancel: &'a CancelToken,
-    total: u64,
-    buf: Vec<u8>,
+    /// Where `buf` starts in the source.
     start: u64,
-    filled: usize,
+    buf: Block,
     pub(super) error: Option<io::Error>,
 }
 
 impl<'a> Reader<'a> {
-    pub(super) fn new(src: &'a dyn BlockSource, cancel: &'a CancelToken) -> Self {
+    pub(super) fn new(src: &'a ReadAhead<'a>, cancel: &'a CancelToken) -> Self {
         Self {
             src,
             cancel,
-            total: src.len(),
-            buf: vec![0; CAP],
             start: 0,
-            filled: 0,
+            buf: Block::default(),
             error: None,
         }
     }
@@ -39,29 +37,40 @@ impl<'a> Reader<'a> {
     fn ensure(&mut self, off: u64, n: usize) -> bool {
         let Some(end) = off
             .checked_add(n as u64)
-            .filter(|&e| e <= self.total && n <= CAP)
+            .filter(|&e| e <= self.src.len() && n <= CAP)
         else {
             return false;
         };
-        if off >= self.start && end <= self.start + self.filled as u64 {
+        if off >= self.start && end <= self.start + self.buf.len() as u64 {
             return true;
         }
         if self.cancel.is_cancelled() {
             return false;
         }
-        let want = (self.total - off).min(CAP as u64) as usize;
-        match self.src.read_exact_at(off, &mut self.buf[..want]) {
-            Ok(()) => {
-                self.start = off;
-                self.filled = want;
+        match self.load(off, end) {
+            Ok((start, buf)) => {
+                (self.start, self.buf) = (start, buf);
                 true
             }
             Err(e) => {
-                self.filled = 0;
+                self.buf = Block::default();
                 self.error.get_or_insert(e);
                 false
             }
         }
+    }
+
+    /// The block holding `[off, end)`, or a copy of just those bytes if they span two.
+    fn load(&self, off: u64, end: u64) -> io::Result<(u64, Block)> {
+        let id = off / BLOCK;
+        let block = self.src.block(id)?;
+        if end <= (id + 1) * BLOCK {
+            return Ok((id * BLOCK, block));
+        }
+        let mut joined = block[(off % BLOCK) as usize..].to_vec();
+        let next = self.src.block(id + 1)?;
+        joined.extend_from_slice(&next[..(end - (id + 1) * BLOCK) as usize]);
+        Ok((off, Block::new(joined)))
     }
 
     pub(super) fn bytes(&mut self, off: u64, n: usize) -> Option<&[u8]> {
@@ -78,7 +87,7 @@ impl<'a> Reader<'a> {
             return None;
         }
         let i = (off - self.start) as usize;
-        Some(&self.buf[i..self.filled])
+        Some(&self.buf[i..])
     }
 
     pub(super) fn u8(&mut self, off: u64) -> Option<u8> {
@@ -128,32 +137,13 @@ impl<'a> Reader<'a> {
                 return None;
             }
             let i = (off - self.start) as usize;
-            let avail = (self.filled - i).min((to - off).min(usize::MAX as u64) as usize);
+            let avail = (self.buf.len() - i).min((to - off).min(usize::MAX as u64) as usize);
             let hay = &self.buf[i..i + avail];
-            if let Some(p) = find_sub(hay, needle) {
+            if let Some(p) = memchr::memmem::find(hay, needle) {
                 return Some(off + p as u64);
             }
             off += (hay.len() - n + 1) as u64;
         }
         None
     }
-}
-
-pub(super) fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    let n = needle.len();
-    if n == 0 || hay.len() < n {
-        return None;
-    }
-    let first = needle[0];
-    let last_start = hay.len() - n;
-    let mut i = 0;
-    while i <= last_start {
-        let p = hay[i..=last_start].iter().position(|&b| b == first)?;
-        i += p;
-        if &hay[i..i + n] == needle {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
 }

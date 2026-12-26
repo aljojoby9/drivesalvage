@@ -210,6 +210,8 @@ pub struct CarveOptions {
     pub max_file_len: u64,
     /// Start-of-file candidates are checked at multiples of this. Default 512.
     pub alignment: u32,
+    /// Areas where no file is looked for, sorted and apart from each other. Default none.
+    pub skip: Vec<ByteRange>,
 }
 
 impl Default for CarveOptions {
@@ -218,6 +220,7 @@ impl Default for CarveOptions {
             kinds: Vec::new(),
             max_file_len: 4 << 30,
             alignment: 512,
+            skip: Vec::new(),
         }
     }
 }
