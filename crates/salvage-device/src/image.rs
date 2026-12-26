@@ -8,9 +8,13 @@ use salvage_io::{is_device_lost, BlockSource, CancelToken, Result, SalvageError}
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 const MAX_CHUNK: u64 = 64 << 20;
+/// Memory for data that is read but not yet written.
+const IN_FLIGHT: u64 = 4 << 20;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 /// Forced progress events closer together than this are too short to give a rate.
 const MIN_RATE_WINDOW: Duration = Duration::from_millis(20);
@@ -45,7 +49,7 @@ pub fn create_image(
 
     let mut engine = Engine {
         src,
-        out,
+        out: &out,
         regions,
         map_path: &map_path,
         source_label: &source_label,
@@ -64,7 +68,7 @@ pub fn create_image(
     // Persist immediately so a crash right after start still leaves a resumable pair.
     engine.save_map()?;
 
-    let run = engine.run();
+    let run = engine.run_with_writer();
     let saved = engine.save_map();
     let completed = match run {
         Ok(()) => true,
@@ -259,9 +263,109 @@ impl RateMeter {
     }
 }
 
+enum Order {
+    Write {
+        data: Vec<u8>,
+        start: u64,
+        len: u64,
+    },
+    /// Everything ordered before this is what these regions describe.
+    SaveMap(RegionMap),
+}
+
+/// The reading side of the writer thread, so that the drive never waits for the image.
+struct Pipe<'a> {
+    buf: Vec<u8>,
+    orders: Sender<Order>,
+    /// Buffers the writer is done with.
+    empty: Receiver<Vec<u8>>,
+    status: &'a WriterStatus,
+}
+
+#[derive(Default)]
+struct WriterStatus {
+    failed: AtomicBool,
+    saving: AtomicBool,
+}
+
+impl Pipe<'_> {
+    /// Hands over the first `len` bytes of `buf`, waiting if the writer is far behind.
+    fn write(&mut self, start: u64, len: u64) -> Result<()> {
+        let next = self.empty.recv().map_err(|_| writer_stopped())?;
+        let data = std::mem::replace(&mut self.buf, next);
+        self.order(Order::Write { data, start, len })
+    }
+
+    fn order(&self, order: Order) -> Result<()> {
+        self.orders.send(order).map_err(|_| writer_stopped())
+    }
+}
+
+/// Only seen when the writer panicked; otherwise its own error is reported instead.
+fn writer_stopped() -> SalvageError {
+    SalvageError::Other("writing the image stopped unexpectedly".into())
+}
+
+#[derive(Default)]
+struct WriterResult {
+    error: Option<SalvageError>,
+    /// `(start, len)` of data that never reached the image.
+    unwritten: Vec<(u64, u64)>,
+}
+
+fn write_orders(
+    out: &ImageOut,
+    map_path: &Path,
+    source_label: &str,
+    orders: &Receiver<Order>,
+    empty: &Sender<Vec<u8>>,
+    status: &WriterStatus,
+) -> WriterResult {
+    let mut result = WriterResult::default();
+    for order in orders {
+        let done = match &order {
+            _ if result.error.is_some() => Ok(()),
+            Order::Write { data, start, len } => out
+                .write_all_at(&data[..*len as usize], *start)
+                .map_err(|source| SalvageError::IoAt {
+                    offset: *start,
+                    source,
+                }),
+            Order::SaveMap(regions) => save_synced(out, map_path, source_label, regions),
+        };
+        if let Err(e) = done {
+            result.error = Some(e);
+            status.failed.store(true, Ordering::Relaxed);
+        }
+        match order {
+            Order::Write { data, start, len } => {
+                if result.error.is_some() {
+                    result.unwritten.push((start, len));
+                }
+                // Fails only when reading is over and no more buffers are needed.
+                let _ = empty.send(data);
+            }
+            Order::SaveMap(_) => status.saving.store(false, Ordering::Relaxed),
+        }
+    }
+    result
+}
+
+/// The image is flushed first so the map never claims data the disk does not hold.
+fn save_synced(
+    out: &ImageOut,
+    map_path: &Path,
+    source_label: &str,
+    regions: &RegionMap,
+) -> Result<()> {
+    out.sync()
+        .map_err(|e| SalvageError::Other(format!("cannot flush image to disk: {e}")))?;
+    save_regions(map_path, source_label, regions)
+}
+
 struct Engine<'a> {
     src: &'a dyn BlockSource,
-    out: ImageOut,
+    out: &'a ImageOut,
     regions: RegionMap,
     map_path: &'a Path,
     source_label: &'a str,
@@ -279,15 +383,50 @@ struct Engine<'a> {
 }
 
 impl Engine<'_> {
-    fn run(&mut self) -> Result<()> {
+    fn run_with_writer(&mut self) -> Result<()> {
         let total = self.regions.total();
         if total == 0 {
             return Ok(());
         }
-        let mut buf = vec![0u8; self.chunk.min(total) as usize];
-        self.copy_pass(&mut buf)?;
-        self.scrape_pass(&mut buf)?;
-        self.retry_pass(&mut buf)
+        let size = self.chunk.min(total);
+        let status = WriterStatus::default();
+        let (out, map_path, source_label) = (self.out, self.map_path, self.source_label);
+        let (run, written) = std::thread::scope(|scope| {
+            let (orders, incoming) = channel();
+            let (returned, empty) = channel();
+            for _ in 0..(IN_FLIGHT / size).clamp(1, 4) {
+                // The receiver is in this function, so this cannot fail.
+                let _ = returned.send(vec![0u8; size as usize]);
+            }
+            let status = &status;
+            let writer = scope.spawn(move || {
+                write_orders(out, map_path, source_label, &incoming, &returned, status)
+            });
+            let mut pipe = Pipe {
+                buf: vec![0u8; size as usize],
+                orders,
+                empty,
+                status,
+            };
+            let run = self.run(&mut pipe);
+            drop(pipe);
+            let written = writer.join().unwrap_or_else(|_| WriterResult {
+                error: Some(writer_stopped()),
+                unwritten: vec![(0, total)],
+            });
+            (run, written)
+        });
+        // These were counted as copied when they were handed over.
+        for (start, len) in written.unwritten {
+            self.regions.set(start, len, State::Untried);
+        }
+        written.error.map_or(run, Err)
+    }
+
+    fn run(&mut self, pipe: &mut Pipe) -> Result<()> {
+        self.copy_pass(pipe)?;
+        self.scrape_pass(pipe)?;
+        self.retry_pass(pipe)
     }
 
     fn enter(&mut self, phase: ImagingPhase) {
@@ -308,7 +447,7 @@ impl Engine<'_> {
         sizes
     }
 
-    fn copy_pass(&mut self, buf: &mut [u8]) -> Result<()> {
+    fn copy_pass(&mut self, pipe: &mut Pipe) -> Result<()> {
         self.enter(ImagingPhase::Copying);
         let chunk = self.chunk;
         let max_skip = (self.regions.total() / 64 / chunk).max(1) * chunk;
@@ -317,7 +456,7 @@ impl Engine<'_> {
         while let Some(r) = self.regions.next_in(cursor, &[State::Untried]) {
             let len = r.len.min(chunk - r.start % chunk);
             self.position = r.start;
-            if self.attempt(buf, r.start, len)? {
+            if self.attempt(pipe, r.start, len)? {
                 consecutive_errors = 0;
                 cursor = r.start + len;
             } else {
@@ -333,7 +472,7 @@ impl Engine<'_> {
         Ok(())
     }
 
-    fn scrape_pass(&mut self, buf: &mut [u8]) -> Result<()> {
+    fn scrape_pass(&mut self, pipe: &mut Pipe) -> Result<()> {
         self.enter(ImagingPhase::Scraping);
         let ladder = self.ladder();
         let mut cursor = 0u64;
@@ -347,7 +486,7 @@ impl Engine<'_> {
             } else {
                 0
             };
-            self.scrape_range(buf, &ladder, r.start, r.end(), level)?;
+            self.scrape_range(pipe, &ladder, r.start, r.end(), level)?;
             cursor = r.end();
         }
         Ok(())
@@ -355,7 +494,7 @@ impl Engine<'_> {
 
     fn scrape_range(
         &mut self,
-        buf: &mut [u8],
+        pipe: &mut Pipe,
         ladder: &[u64],
         start: u64,
         end: u64,
@@ -367,9 +506,9 @@ impl Engine<'_> {
             let piece_end = ((pos / size + 1) * size).min(end);
             let len = piece_end - pos;
             self.position = pos;
-            if !self.attempt(buf, pos, len)? {
+            if !self.attempt(pipe, pos, len)? {
                 if level + 1 < ladder.len() {
-                    self.scrape_range(buf, ladder, pos, piece_end, level + 1)?;
+                    self.scrape_range(pipe, ladder, pos, piece_end, level + 1)?;
                 } else {
                     self.regions.set(pos, len, State::Bad);
                 }
@@ -379,7 +518,7 @@ impl Engine<'_> {
         Ok(())
     }
 
-    fn retry_pass(&mut self, buf: &mut [u8]) -> Result<()> {
+    fn retry_pass(&mut self, pipe: &mut Pipe) -> Result<()> {
         self.enter(ImagingPhase::Retrying);
         for _ in 0..self.retries {
             let bad = self.regions.bad_ranges();
@@ -391,7 +530,7 @@ impl Engine<'_> {
                 while pos < range.end() {
                     let piece_end = ((pos / self.sector + 1) * self.sector).min(range.end());
                     self.position = pos;
-                    self.attempt(buf, pos, piece_end - pos)?;
+                    self.attempt(pipe, pos, piece_end - pos)?;
                     pos = piece_end;
                 }
             }
@@ -399,21 +538,18 @@ impl Engine<'_> {
         Ok(())
     }
 
-    /// Reads `[start, start+len)`; on success writes it to the image and marks it finished.
+    /// Reads `[start, start+len)`; on success hands it to the writer and marks it finished.
     /// Returns `Ok(false)` for a read error (the caller decides how to classify it).
-    fn attempt(&mut self, buf: &mut [u8], start: u64, len: u64) -> Result<bool> {
+    fn attempt(&mut self, pipe: &mut Pipe, start: u64, len: u64) -> Result<bool> {
         if self.cancel.is_cancelled() {
             return Err(SalvageError::Cancelled);
         }
-        let data = &mut buf[..len as usize];
-        let ok = match self.src.read_exact_at(start, data) {
+        if pipe.status.failed.load(Ordering::Relaxed) {
+            return Err(writer_stopped());
+        }
+        let ok = match self.src.read_exact_at(start, &mut pipe.buf[..len as usize]) {
             Ok(()) => {
-                self.out
-                    .write_all_at(data, start)
-                    .map_err(|source| SalvageError::IoAt {
-                        offset: start,
-                        source,
-                    })?;
+                pipe.write(start, len)?;
                 self.regions.set(start, len, State::Finished);
                 self.rate.bytes += len;
                 true
@@ -429,14 +565,18 @@ impl Engine<'_> {
                 false
             }
         };
-        self.tick()?;
+        self.tick(pipe)?;
         Ok(ok)
     }
 
-    fn tick(&mut self) -> Result<()> {
+    fn tick(&mut self, pipe: &Pipe) -> Result<()> {
         let now = Instant::now();
-        if now.duration_since(self.last_save) >= self.save_interval {
-            self.save_map()?;
+        // Flushing a slow disk can take longer than the interval; one save at a time is enough.
+        if now.duration_since(self.last_save) >= self.save_interval
+            && !pipe.status.saving.swap(true, Ordering::Relaxed)
+        {
+            pipe.order(Order::SaveMap(self.regions.clone()))?;
+            self.last_save = now;
         }
         if now.duration_since(self.last_emit) >= PROGRESS_INTERVAL {
             self.emit(false);
@@ -444,12 +584,9 @@ impl Engine<'_> {
         Ok(())
     }
 
-    /// The image is flushed first so the map never claims data the disk does not hold.
+    /// Only while no writer is running, which would still have data to write.
     fn save_map(&mut self) -> Result<()> {
-        self.out
-            .sync()
-            .map_err(|e| SalvageError::Other(format!("cannot flush image to disk: {e}")))?;
-        save_regions(self.map_path, self.source_label, &self.regions)?;
+        save_synced(self.out, self.map_path, self.source_label, &self.regions)?;
         self.last_save = Instant::now();
         Ok(())
     }
@@ -653,6 +790,66 @@ mod tests {
         src.unplug_after = None;
         let report = run(&src).unwrap();
         assert!(report.complete && report.bad_ranges.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), src.data);
+    }
+
+    #[test]
+    fn data_that_could_not_be_written_is_not_counted_as_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.img");
+        let src = SimSource::new(64 * 8192);
+        std::fs::write(&path, vec![0u8; src.data.len()]).unwrap();
+        // Writing through a read-only handle fails, as it does on a full disk.
+        let out = ImageOut {
+            file: File::open(&path).unwrap(),
+        };
+        let map_path = map_path_for(&path);
+        let cancel = CancelToken::new();
+        let mut engine = Engine {
+            src: &src,
+            out: &out,
+            regions: RegionMap::new(src.len()),
+            map_path: &map_path,
+            source_label: "sim-device",
+            sector: SECTOR,
+            chunk: 8192,
+            retries: 1,
+            save_interval: Duration::from_secs(3600),
+            last_save: Instant::now(),
+            progress: &mut |_| {},
+            cancel: &cancel,
+            phase: ImagingPhase::Copying,
+            position: 0,
+            last_emit: Instant::now(),
+            rate: RateMeter::new(),
+        };
+        assert!(matches!(
+            engine.run_with_writer(),
+            Err(SalvageError::IoAt { offset: 0, .. })
+        ));
+        assert_eq!(engine.regions.bytes_in(State::Finished), 0);
+        assert_eq!(engine.regions.bytes_unresolved(), src.len());
+    }
+
+    #[test]
+    fn a_map_that_cannot_be_saved_stops_the_copy_and_it_can_be_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.img");
+        let map_path = map_path_for(&path);
+        let src = SimSource::new(200 * 8192);
+        let in_the_way = dir.path().join("d.img.map.tmp");
+        let run = |progress: &mut dyn FnMut(&ImagingProgress)| {
+            create_image(&src, &path, &opts(8192), progress, &CancelToken::new())
+        };
+        let err = run(&mut |_| {
+            let _ = std::fs::create_dir(&in_the_way);
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("cannot save map file"), "{err}");
+        assert!(!crate::load_map(&map_path).unwrap().complete);
+
+        std::fs::remove_dir(&in_the_way).unwrap();
+        assert!(run(&mut |_| {}).unwrap().complete);
         assert_eq!(std::fs::read(&path).unwrap(), src.data);
     }
 

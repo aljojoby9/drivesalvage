@@ -3,6 +3,7 @@
 
 use salvage_io::BlockSource;
 use std::io;
+use std::sync::Mutex;
 
 /// Raw devices reject reads whose offset, length or buffer address are not sector
 /// aligned. Implementors only ever see aligned requests.
@@ -22,6 +23,8 @@ pub(crate) struct AlignedReader<D: RawRead> {
     len: u64,
     sector: u64,
     label: String,
+    /// The last bounce buffer; getting megabytes of fresh memory for every read is slow.
+    spare: Mutex<Vec<u8>>,
 }
 
 impl<D: RawRead> AlignedReader<D> {
@@ -31,6 +34,7 @@ impl<D: RawRead> AlignedReader<D> {
             len,
             sector: u64::from(sector_size.max(1)),
             label,
+            spare: Mutex::default(),
         }
     }
 }
@@ -50,10 +54,15 @@ impl<D: RawRead> BlockSource for AlignedReader<D> {
         }
         let want = (buf.len() as u64).min(self.len - offset) as usize;
         // Filesystem parsers issue many small reads, so size the bounce buffer to this
-        // request instead of always allocating the maximum span.
+        // request instead of always using the maximum span.
         let first_span = (offset % self.sector + want as u64).div_ceil(self.sector) * self.sector;
         let max_span = ((MAX_RAW_READ as u64 / self.sector).max(1) * self.sector).min(first_span);
-        let mut backing = vec![0u8; max_span as usize + BUFFER_ALIGN];
+        let mut spare = self.spare.lock().unwrap_or_else(|e| e.into_inner());
+        let mut backing = std::mem::take(&mut *spare);
+        drop(spare);
+        if backing.len() < max_span as usize + BUFFER_ALIGN {
+            backing = vec![0u8; max_span as usize + BUFFER_ALIGN];
+        }
         let skew = backing.as_ptr().align_offset(BUFFER_ALIGN);
         if skew > BUFFER_ALIGN {
             return Err(io::Error::other("cannot align bounce buffer"));
@@ -86,6 +95,7 @@ impl<D: RawRead> BlockSource for AlignedReader<D> {
             buf[done..done + usable].copy_from_slice(&bounce[lead..lead + usable]);
             done += usable;
         }
+        *self.spare.lock().unwrap_or_else(|e| e.into_inner()) = backing;
         Ok(done)
     }
 

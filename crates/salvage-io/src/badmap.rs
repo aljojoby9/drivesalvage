@@ -29,11 +29,24 @@ impl BadSectorMap {
     }
 
     pub fn from_ranges(ranges: impl IntoIterator<Item = ByteRange>) -> Self {
-        let map = Self::new();
-        for r in ranges {
-            map.insert(r);
+        let mut sorted: Vec<ByteRange> = ranges.into_iter().filter(|r| r.len > 0).collect();
+        sorted.sort_unstable_by_key(|r| r.start);
+        let mut merged: Vec<ByteRange> = Vec::new();
+        for r in sorted {
+            match merged.last_mut() {
+                Some(last) if r.start <= last.end() => {
+                    last.len = last.end().max(r.end()) - last.start;
+                }
+                _ => merged.push(ByteRange {
+                    start: r.start,
+                    len: r.end() - r.start,
+                }),
+            }
         }
-        map
+        merged.shrink_to_fit();
+        Self {
+            ranges: Mutex::new(merged),
+        }
     }
 
     pub fn insert(&self, range: ByteRange) {
@@ -149,6 +162,38 @@ mod tests {
         assert_eq!(m.bad_bytes_in(1536, 2560), 0);
         assert_eq!(m.bad_bytes_in(0, 10_000), 1536);
         assert!(!m.overlaps(1536, 2560));
+    }
+
+    #[test]
+    fn building_at_once_equals_inserting_one_by_one() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        for round in 0..200 {
+            let spread = 10 + round * 20;
+            let mut ranges: Vec<ByteRange> = (0..100)
+                .map(|_| ByteRange {
+                    start: next(spread),
+                    len: next(12),
+                })
+                .collect();
+            ranges.push(ByteRange {
+                start: u64::MAX - next(5),
+                len: 10,
+            });
+            let one_by_one = BadSectorMap::new();
+            for &r in &ranges {
+                one_by_one.insert(r);
+            }
+            assert_eq!(
+                BadSectorMap::from_ranges(ranges).ranges(),
+                one_by_one.ranges()
+            );
+        }
     }
 
     #[test]
