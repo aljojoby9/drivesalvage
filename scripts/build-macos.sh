@@ -69,7 +69,7 @@ sed -e "s|@BUNDLE_ID@|$BUNDLE_ID|g" -e "s|@VERSION@|$VERSION|g" \
 plutil -lint "$APP/Contents/Info.plist"
 
 cp assets/icon.icns "$APP/Contents/Resources/icon.icns"
-cp LICENSE "$APP/Contents/Resources/LICENSE"
+cp LICENSE THIRD-PARTY-NOTICES.txt "$APP/Contents/Resources/"
 
 SIGNED=0
 if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then

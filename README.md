@@ -165,4 +165,12 @@ Linux or WSL as root:
 wsl -d Ubuntu -u root -- bash fixtures/make_fixtures.sh
 ```
 
+After changing a dependency, run `python scripts/third_party_notices.py`; CI fails when the
+list of licences is out of date.
+
 Releases: see [docs/RELEASING.md](docs/RELEASING.md).
+
+## License
+
+[MIT](LICENSE). The open-source software inside DriveSalvage is listed in
+[THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).

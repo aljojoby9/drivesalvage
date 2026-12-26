@@ -351,7 +351,7 @@ impl App {
             self.safety_badge(ui);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("About").clicked() {
-                    self.about_open = true;
+                    self.about_open = !self.about_open;
                 }
             });
         });
@@ -638,7 +638,8 @@ impl App {
         let mut open = true;
         let log_dir = crate::platform::log_dir();
         let log_path = self.log_path.clone();
-        let mut open_logs = None;
+        let notices = crate::platform::licence_notices();
+        let mut open_path = None;
         egui::Window::new("About DriveSalvage")
             .open(&mut open)
             .collapsible(false)
@@ -660,12 +661,19 @@ impl App {
                      separate, optional step that is only offered after your files are safe.",
                 );
                 ui.add_space(10.0);
-                ui.label(RichText::new("License").strong());
-                widgets::wrapped(ui, format!("Released under the {} license.", env!("CARGO_PKG_LICENSE")));
+                ui.label(RichText::new("Licence").strong());
+                widgets::wrapped(ui, format!("Released under the {} licence.", env!("CARGO_PKG_LICENSE")));
+                if let Some(file) = &notices {
+                    widgets::wrapped(ui, "It contains open-source software by many other people.");
+                    ui.add_space(4.0);
+                    if widgets::secondary_button(ui, "Open-source licences").clicked() {
+                        open_path = Some(("Opening the licences", file.clone()));
+                    }
+                }
                 ui.add_space(12.0);
                 if let Some(dir) = &log_dir {
                     if widgets::secondary_button(ui, "Open log folder").clicked() {
-                        open_logs = Some(dir.clone());
+                        open_path = Some(("Opening the log folder", dir.clone()));
                     }
                     if let Some(file) = &log_path {
                         ui.label(theme::muted(format!("Current log: {}", file.display()), &p).size(12.5));
@@ -677,9 +685,9 @@ impl App {
         if !open {
             self.about_open = false;
         }
-        if let Some(dir) = open_logs {
-            if let Err(e) = crate::platform::open_path(&dir) {
-                self.show_error(UserError::from_io("Opening the log folder", &e));
+        if let Some((what, path)) = open_path {
+            if let Err(e) = crate::platform::open_path(&path) {
+                self.show_error(UserError::from_io(what, &e));
             }
         }
     }

@@ -29,6 +29,18 @@ pub fn log_dir() -> Option<PathBuf> {
     }
 }
 
+/// The licences of the open-source parts, installed with the app.
+pub fn licence_notices() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let dir = if cfg!(target_os = "macos") {
+        dir.parent()?.join("Resources")
+    } else {
+        dir.to_owned()
+    };
+    Some(dir.join("THIRD-PARTY-NOTICES.txt")).filter(|file| file.is_file())
+}
+
 /// Keeps a command-line tool from flashing a black window.
 pub fn hide_console(_cmd: &mut Command) {
     #[cfg(windows)]

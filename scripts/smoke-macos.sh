@@ -31,6 +31,7 @@ codesign --verify --deep --strict "$APP"
 for bin in DriveSalvage drivesalvage-cli; do
   lipo "$APP/Contents/MacOS/$bin" -verify_arch arm64 x86_64
 done
+[[ -s "$APP/Contents/Resources/THIRD-PARTY-NOTICES.txt" ]] || { echo "error: the licence notices are missing" >&2; exit 1; }
 "$CLI" --version
 
 echo "==> Creating a FAT32 test disk with known files, one of them deleted"

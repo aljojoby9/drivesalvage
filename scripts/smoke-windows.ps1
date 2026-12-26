@@ -227,6 +227,11 @@ $exe = Join-Path $InstallDir 'DriveSalvage.exe'
 if ($app.Path -ne $exe) { throw "the wrong copy is running: $($app.Path)" }
 $null = Wait-Until 'the drive list' 60 { -not (Find-Control (Get-Windows 'DriveSalvage') '^Looking for drives' 'Text') }
 Save-Screenshot 'app-started'
+if (-not (Test-Path (Join-Path $InstallDir 'THIRD-PARTY-NOTICES.txt'))) { throw 'the licence notices were not installed' }
+Click DriveSalvage '^About$'
+$null = Wait-Until 'the licences button' 30 { Find-Control (Get-Windows 'DriveSalvage') '^Open-source licences$' 'Button' }
+Save-Screenshot 'about'
+Click DriveSalvage '^About$'
 
 Step 'Opening the image, deep scanning and recovering everything'
 Click DriveSalvage '^Open a disk image'

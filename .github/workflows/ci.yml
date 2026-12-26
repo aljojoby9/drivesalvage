@@ -52,6 +52,8 @@ jobs:
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
+      - name: Licence notices are up to date
+        run: python3 scripts/third_party_notices.py --check
       - name: Cache fixture corpus
         id: corpus
         uses: actions/cache@v4
