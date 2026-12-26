@@ -66,7 +66,8 @@ it tells you exactly which files came back complete.
 3. **Protect (recommended for failing drives).** Make a safety copy on another disk. It
    can be paused and resumed. Everything after this works from the copy.
 4. **Scan.** A quick scan reads the folders. Use **Deep scan** for formatted drives or
-   when nothing is found.
+   when nothing is found. For files deleted by mistake from a healthy, nearly full drive,
+   also tick **Faster**.
 5. **Select files** (click a picture's name to preview it) and **Recover** them to a folder on a different disk.
    Files that need a closer look are listed on screen.
 6. **Fix the drive (optional).** Run the system's disk check, or erase and reformat.
@@ -93,6 +94,24 @@ drivesalvage-cli repair 2 --check --i-have-recovered-my-data "E:\recovered\Drive
 
 `repair` refuses to run unless it is given a complete image of that exact drive or a
 finished recovery folder made from it, and it asks you to type the drive's model name.
+
+## How long it takes
+
+The drive sets the pace. Reading a whole 64 GB stick at 100 MB/s takes about 11 minutes,
+and a deep scan takes little longer than that. Damaged drives can be much slower.
+
+Measured with simulated healthy drives on one Windows laptop:
+
+| Job | 0.2.1 | 0.3.0 |
+|---|---|---|
+| Deep scan of 1.4 GB at 400 MB/s | 5.7 s | 4.1 s |
+| Memory used by that scan | 80 MB | 27 MB |
+| Recover 2,000 small photos | 4.2 s | 2.5 s |
+| Safety copy of 2 GB at 400 MB/s | 7.2 s | 6.0 s |
+| Open a volume with 300,000 files | 3.6 s | 0.5 s |
+
+With **Faster**, a deep scan of a 609 MB stick that is 75% full took 1.8 s instead of 6.4 s.
+The app's window itself needs about 250 MB of memory.
 
 ## Security warnings on first launch
 
@@ -131,6 +150,7 @@ Rust workspace (pinned toolchain in CI: 1.100).
 cargo test --workspace --release
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p salvage-gui -- path\to\disk.img     # opens an image directly
+cargo run --release -p salvage-core --example bench    # speed and memory of the slow jobs
 ```
 
 The recovery acceptance tests run against generated disk images (FAT12/16/32, exFAT,
