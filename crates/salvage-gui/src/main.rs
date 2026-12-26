@@ -19,9 +19,12 @@ fn main() -> eframe::Result {
     // Lets "Open with" and drag-onto-icon open a disk image directly.
     let image_arg = std::env::args_os().nth(1).map(std::path::PathBuf::from);
 
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon.png"))
+        .expect("the bundled icon is a valid PNG");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("DriveSalvage")
+            .with_icon(icon)
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([1000.0, 680.0]),
         ..Default::default()

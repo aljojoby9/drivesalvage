@@ -318,6 +318,15 @@ fn device_table(ui: &mut Ui, devices: &[DeviceInfo], selected: &mut Option<Strin
                     Sense::click()
                 },
             );
+            // The row is painted by hand, so screen readers need to be told what it is.
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::Role::RadioButton,
+                    !blocked,
+                    is_selected,
+                    format!("{}, {}", display_name(device), format::size(device.size)),
+                )
+            });
             let painter = ui.painter();
             if is_selected {
                 painter.rect_filled(

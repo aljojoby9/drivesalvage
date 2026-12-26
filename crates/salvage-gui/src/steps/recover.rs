@@ -118,7 +118,7 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
         ui,
         "Recover your files",
         "Files are copied to a folder on a different disk. Each copy is read back and checked \
-         against the original, so you know exactly which files are complete.",
+         against what was read from the drive, and files that need a closer look are listed.",
     );
     let Some(session) = app.session.clone() else {
         callout::info(ui, "Scan a drive first.");
@@ -310,7 +310,7 @@ fn results(app: &mut App, ui: &mut Ui, p: &Palette, report: &RecoveryReport) {
             callout::Kind::Success,
             Some("All files recovered"),
             &format!(
-                "{} files were copied and every one matches the original exactly.",
+                "{} files were copied, and every copy matches what was read from the drive.",
                 format::count(total)
             ),
             None,
@@ -320,8 +320,8 @@ fn results(app: &mut App, ui: &mut Ui, p: &Palette, report: &RecoveryReport) {
             ui,
             callout::Kind::Warning,
             Some("Recovery finished, some files need attention"),
-            "Damaged files were copied but contain areas that could not be read (filled with zeros). \
-             They may still open; check them before relying on them.",
+            "These files were copied, but part of each was unreadable or overwritten, or its \
+             location is uncertain. Open them before relying on them; the reasons are listed below.",
             None,
         );
     }
@@ -334,7 +334,7 @@ fn results(app: &mut App, ui: &mut Ui, p: &Palette, report: &RecoveryReport) {
             progress::stat(
                 ui,
                 &format::count(report.damaged),
-                "damaged",
+                "need attention",
                 if report.damaged > 0 { p.warn } else { p.muted },
             );
             ui.add_space(28.0);

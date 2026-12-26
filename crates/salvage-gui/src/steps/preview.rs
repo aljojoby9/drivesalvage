@@ -19,7 +19,7 @@ const THUMB: u32 = 440;
 const WIDTH: f32 = 220.0;
 
 enum Content {
-    Loading(Task<(), Option<ColorImage>>),
+    Loading(Task<(), Result<ColorImage, &'static str>>),
     Picture(TextureHandle),
     Text(&'static str),
 }
@@ -71,7 +71,11 @@ impl Preview {
                 drop(session);
                 let data = data?;
                 cancel.check().map_err(SalvageError::from)?;
-                Ok(decode(data))
+                Ok(if data.len() >= MAX_FILE {
+                    Err("This picture is too large to preview.")
+                } else {
+                    decode(data).ok_or("This picture cannot be opened. It is probably damaged.")
+                })
             }))
         } else {
             Content::Text("No preview for this kind of file.")
@@ -91,10 +95,10 @@ impl Preview {
             return;
         };
         self.content = match result {
-            Ok(Some(image)) => {
+            Ok(Ok(image)) => {
                 Content::Picture(ctx.load_texture("preview", image, TextureOptions::LINEAR))
             }
-            Ok(None) => Content::Text("This picture cannot be opened. It is probably damaged."),
+            Ok(Err(reason)) => Content::Text(reason),
             Err(e) => {
                 log::warn!("preview of {} failed: {e:?}", self.name);
                 Content::Text("This file could not be read.")

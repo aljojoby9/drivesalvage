@@ -10,7 +10,6 @@ path = "src/main.rs"
 
 [dependencies]
 salvage-core.workspace = true
-salvage-io.workspace = true
 eframe.workspace = true
 rfd.workspace = true
 env_logger.workspace = true
