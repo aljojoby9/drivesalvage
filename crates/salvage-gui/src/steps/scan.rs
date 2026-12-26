@@ -7,7 +7,7 @@ use crate::tasks::{JobError, Task};
 use crate::theme::{self, Palette};
 use crate::widgets::{self, callout, progress};
 use eframe::egui::{self, Align, Layout, RichText, Ui};
-use salvage_core::{EntryState, SalvageError, ScanOptions, ScanPhase, ScanUpdate, Session};
+use salvage_core::{SalvageError, ScanOptions, ScanPhase, ScanUpdate, Session};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,6 +20,8 @@ pub struct State {
     last: Option<ScanUpdate>,
     finished: bool,
     stopped_early: bool,
+    /// How many files of each kind the deep scan found.
+    carved_summary: String,
     /// When and where the current phase started, for the time estimate.
     pace: Option<(ScanPhase, Instant, u64)>,
 }
@@ -59,6 +61,18 @@ impl State {
     }
 }
 
+fn summarize_carved(session: &Session) -> String {
+    let mut by_kind: BTreeMap<&str, u64> = BTreeMap::new();
+    for c in session.carved() {
+        *by_kind.entry(salvage_core::carved_label(c)).or_default() += 1;
+    }
+    let kinds: Vec<String> = by_kind
+        .iter()
+        .map(|(kind, n)| format!("{} {kind}", format::count(*n)))
+        .collect();
+    kinds.join(", ")
+}
+
 pub fn poll(app: &mut App) {
     let Some(task) = &mut app.scan.task else {
         return;
@@ -75,6 +89,7 @@ pub fn poll(app: &mut App) {
     app.select = crate::steps::select::State::default();
     match result {
         Ok((session, err)) => {
+            app.scan.carved_summary = summarize_carved(&session);
             app.session = Some(Arc::new(session));
             app.scan.finished = true;
             match err {
@@ -248,18 +263,12 @@ fn results(app: &mut App, ui: &mut Ui, p: &Palette, session: &Session) -> bool {
                 });
             });
             if v.is_mounted() {
-                let files = v.entries().iter().filter(|e| !e.is_dir);
-                let (mut total, mut deleted, mut bytes) = (0u64, 0u64, 0u64);
-                for e in files {
-                    total += 1;
-                    bytes += e.size;
-                    deleted += u64::from(e.state == EntryState::Deleted);
-                }
+                let totals = v.totals();
                 ui.label(format!(
                     "{} files ({}), including {} deleted",
-                    format::count(total),
-                    format::size(bytes),
-                    format::count(deleted)
+                    format::count(totals.files),
+                    format::size(totals.bytes),
+                    format::count(totals.deleted)
                 ));
             } else if let Some(err) = &v.error {
                 ui.label(RichText::new("The files on this volume could not be read.").color(p.bad));
@@ -275,12 +284,6 @@ fn results(app: &mut App, ui: &mut Ui, p: &Palette, session: &Session) -> bool {
 
     if !session.carved().is_empty() {
         any = true;
-        let mut by_kind: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
-        for c in session.carved() {
-            let e = by_kind.entry(salvage_core::carved_label(c)).or_default();
-            e.0 += 1;
-            e.1 += c.len;
-        }
         widgets::card(ui, |ui| {
             ui.label(RichText::new("Found by deep scan").size(16.0).strong());
             widgets::wrapped(
@@ -291,11 +294,7 @@ fn results(app: &mut App, ui: &mut Ui, p: &Palette, session: &Session) -> bool {
                 .color(p.muted),
             );
             ui.add_space(4.0);
-            let summary: Vec<String> = by_kind
-                .iter()
-                .map(|(kind, (n, _))| format!("{} {kind}", format::count(*n)))
-                .collect();
-            widgets::wrapped(ui, summary.join(", "));
+            widgets::wrapped(ui, app.scan.carved_summary.as_str());
             if session.duplicates_hidden() > 0 {
                 ui.add_space(4.0);
                 ui.label(theme::muted(

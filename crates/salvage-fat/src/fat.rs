@@ -90,7 +90,7 @@ impl FileSystemReader for FatReader {
     }
 
     fn entries(&self) -> &[FsEntry] {
-        &self.fs.list.entries
+        &self.fs.entries
     }
 
     fn notes(&self) -> &[String] {

@@ -59,6 +59,130 @@ pub struct TreeNode {
     pub depth: usize,
 }
 
+/// How many files there are, and their size in bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Totals {
+    pub files: u64,
+    pub bytes: u64,
+    /// How many of `files` are deleted ones.
+    pub deleted: u64,
+}
+
+impl Totals {
+    fn of(e: &FsEntry) -> Self {
+        if e.is_dir {
+            return Self::default();
+        }
+        Self {
+            files: 1,
+            bytes: e.size,
+            deleted: u64::from(e.state == EntryState::Deleted),
+        }
+    }
+
+    fn add(&mut self, other: Totals) {
+        self.files += other.files;
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        self.deleted += other.deleted;
+    }
+}
+
+/// The folder tree over a flat entry list, kept as sorted lists because a volume can hold
+/// millions of entries. All positions are indices into that entry list.
+#[derive(Default)]
+struct Tree {
+    by_id: Vec<usize>,
+    /// Entries grouped by folder, in display order within each.
+    listing: Vec<usize>,
+    /// Sorted by id; the root comes first.
+    folders: Vec<Folder>,
+}
+
+struct Folder {
+    id: Option<EntryId>,
+    /// Its entries in `Tree::listing`.
+    range: std::ops::Range<usize>,
+    /// Everything below it, at any depth.
+    totals: Totals,
+}
+
+impl Tree {
+    fn new(entries: &[FsEntry]) -> Self {
+        let mut by_id: Vec<usize> = (0..entries.len()).collect();
+        by_id.sort_by_key(|&i| entries[i].id);
+        let mut tree = Self {
+            by_id,
+            ..Self::default()
+        };
+        // A parent id that points nowhere would hide the entry; show it at the root.
+        let parents: Vec<Option<EntryId>> = entries
+            .iter()
+            .map(|e| e.parent.filter(|&p| tree.find(entries, p).is_some()))
+            .collect();
+        let mut listing: Vec<usize> = (0..entries.len()).collect();
+        listing.sort_by_key(|&i| parents[i]);
+
+        let mut start = 0;
+        for group in listing.chunk_by_mut(|&a, &b| parents[a] == parents[b]) {
+            let mut totals = Totals::default();
+            for &i in &*group {
+                totals.add(Totals::of(&entries[i]));
+            }
+            tree.folders.push(Folder {
+                id: parents[group[0]],
+                range: start..start + group.len(),
+                totals,
+            });
+            start += group.len();
+            group.sort_by_cached_key(|&i| (!entries[i].is_dir, entries[i].name.to_lowercase()));
+        }
+        tree.listing = listing;
+        tree.folders.shrink_to_fit();
+        tree.sum_up(entries, &parents);
+        tree
+    }
+
+    /// Adds the totals of every folder to the folder it is in, innermost first. Folders that
+    /// contain each other, which only damage can cause, are left out.
+    fn sum_up(&mut self, entries: &[FsEntry], parents: &[Option<EntryId>]) {
+        let outer: Vec<Option<usize>> = self
+            .folders
+            .iter()
+            .map(|f| self.position(parents[self.find(entries, f.id?)?]))
+            .collect();
+        let mut waiting_for = vec![0usize; self.folders.len()];
+        for &o in outer.iter().flatten() {
+            waiting_for[o] += 1;
+        }
+        let mut ready: Vec<usize> = (0..outer.len()).filter(|&f| waiting_for[f] == 0).collect();
+        while let Some(f) = ready.pop() {
+            let Some(o) = outer[f] else { continue };
+            let totals = self.folders[f].totals;
+            self.folders[o].totals.add(totals);
+            waiting_for[o] -= 1;
+            if waiting_for[o] == 0 {
+                ready.push(o);
+            }
+        }
+    }
+
+    fn find(&self, entries: &[FsEntry], id: EntryId) -> Option<usize> {
+        let at = self
+            .by_id
+            .binary_search_by_key(&id, |&i| entries[i].id)
+            .ok()?;
+        Some(self.by_id[at])
+    }
+
+    fn position(&self, id: Option<EntryId>) -> Option<usize> {
+        self.folders.binary_search_by_key(&id, |f| f.id).ok()
+    }
+
+    fn folder(&self, id: Option<EntryId>) -> Option<&Folder> {
+        self.position(id).map(|i| &self.folders[i])
+    }
+}
+
 pub struct MountedVolume {
     pub index: usize,
     pub detected: DetectedVolume,
@@ -70,8 +194,8 @@ pub struct MountedVolume {
     pub error: Option<String>,
     pub(crate) reader: Option<Box<dyn FileSystemReader>>,
     disk_bad: Arc<BadSectorMap>,
-    children: HashMap<Option<EntryId>, Vec<usize>>,
-    by_id: HashMap<EntryId, usize>,
+    tree: Tree,
+    totals: Totals,
     /// Deleted files whose space other files now use, and how many bytes of it.
     overwritten: HashMap<EntryId, u64>,
 }
@@ -93,31 +217,13 @@ impl MountedVolume {
                 None,
             ),
         };
-        let mut children: HashMap<Option<EntryId>, Vec<usize>> = HashMap::new();
-        let mut by_id = HashMap::new();
-        if let Some(r) = &reader {
-            for (i, e) in r.entries().iter().enumerate() {
-                by_id.insert(e.id, i);
-            }
-            for (i, e) in r.entries().iter().enumerate() {
-                // A parent id that points nowhere would hide the entry; show it at the root.
-                let parent = e.parent.filter(|p| by_id.contains_key(p));
-                children.entry(parent).or_default().push(i);
-            }
-            let entries = r.entries();
-            for list in children.values_mut() {
-                list.sort_by(|&a, &b| {
-                    let (ea, eb) = (&entries[a], &entries[b]);
-                    eb.is_dir
-                        .cmp(&ea.is_dir)
-                        .then_with(|| ea.name.to_lowercase().cmp(&eb.name.to_lowercase()))
-                });
-            }
+        let entries = reader.as_ref().map_or(&[][..], |r| r.entries());
+        let tree = Tree::new(entries);
+        let mut totals = Totals::default();
+        for e in entries {
+            totals.add(Totals::of(e));
         }
-        let overwritten = reader
-            .as_ref()
-            .map(|r| overwritten_files(r.entries()))
-            .unwrap_or_default();
+        let overwritten = overwritten_files(entries);
         Self {
             index,
             detected,
@@ -127,8 +233,8 @@ impl MountedVolume {
             error,
             reader,
             disk_bad,
-            children,
-            by_id,
+            tree,
+            totals,
             overwritten,
         }
     }
@@ -153,11 +259,26 @@ impl MountedVolume {
     /// Indices into [`Self::entries`] of the children of `parent` (`None` = root),
     /// directories first, then by name.
     pub fn children(&self, parent: Option<EntryId>) -> &[usize] {
-        self.children.get(&parent).map(Vec::as_slice).unwrap_or(&[])
+        self.tree
+            .folder(parent)
+            .map_or(&[], |f| &self.tree.listing[f.range.clone()])
+    }
+
+    /// All files on the volume.
+    pub fn totals(&self) -> Totals {
+        self.totals
+    }
+
+    /// The files in a folder and everything below it.
+    pub fn folder_totals(&self, id: EntryId) -> Totals {
+        self.tree
+            .folder(Some(id))
+            .map_or_else(Totals::default, |f| f.totals)
     }
 
     pub fn entry(&self, id: EntryId) -> Option<&FsEntry> {
-        self.by_id.get(&id).map(|&i| &self.entries()[i])
+        let entries = self.entries();
+        self.tree.find(entries, id).map(|i| &entries[i])
     }
 
     /// Slash-separated path from the volume root, e.g. `Photos/2024/img.jpg`.
@@ -209,13 +330,15 @@ impl MountedVolume {
 
     /// Bytes the filesystem no longer has a location for; they are recovered as zeros.
     pub fn missing_bytes(&self, id: EntryId) -> u64 {
+        self.entry(id).map_or(0, |e| self.missing_in(e))
+    }
+
+    fn missing_in(&self, e: &FsEntry) -> u64 {
         // On NTFS, small and sparse files legitimately have fewer extents than bytes.
-        if self.kind == Some(FsKind::Ntfs) {
+        if e.is_dir || self.kind == Some(FsKind::Ntfs) {
             return 0;
         }
-        self.entry(id).filter(|e| !e.is_dir).map_or(0, |e| {
-            e.size.saturating_sub(e.extents.iter().map(|x| x.len).sum())
-        })
+        e.size.saturating_sub(e.extents.iter().map(|x| x.len).sum())
     }
 
     pub fn is_mounted(&self) -> bool {
@@ -263,18 +386,27 @@ impl Session {
     /// Reads the device directly (read-only). Unreadable sectors are zero-filled and tracked.
     pub fn open_device(device: &DeviceInfo) -> Result<Self> {
         let raw = salvage_device::open_device(device)?;
+        let mut session = Self::open_source(raw);
+        session.info.description = format!("{} ({})", device.model, device.path);
+        session.info.device = Some(device.clone());
+        Ok(session)
+    }
+
+    /// Reads any other source, e.g. a simulated drive. Unreadable sectors are zero-filled and
+    /// tracked.
+    pub fn open_source(raw: SharedSource) -> Self {
         let bad = Arc::new(BadSectorMap::new());
         let source = Arc::new(TolerantSource::new(raw, bad.clone()));
-        Ok(Self::new(
+        Self::new(
             SourceInfo {
-                description: format!("{} ({})", device.model, device.path),
+                description: source.describe(),
                 size: source.len(),
-                device: Some(device.clone()),
+                device: None,
                 image_path: None,
             },
             source,
             bad,
-        ))
+        )
     }
 
     /// Reads a disk image. If `<image>.map` exists (written by imaging), its unreadable
@@ -515,7 +647,7 @@ impl Session {
             .flat_map(|v| {
                 v.entries()
                     .iter()
-                    .filter(|e| e.state == EntryState::Active && v.missing_bytes(e.id) == 0)
+                    .filter(|e| e.state == EntryState::Active && v.missing_in(e) == 0)
                     .filter_map(|e| Some(v.detected.offset + e.extents.first()?.offset))
             })
             .collect();
@@ -607,5 +739,71 @@ pub(crate) fn guarded<T>(
                 "internal error while parsing damaged data: {what}"
             )))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: EntryId, parent: Option<EntryId>, name: &str, size: Option<u64>) -> FsEntry {
+        FsEntry {
+            id,
+            parent,
+            name: name.into(),
+            is_dir: size.is_none(),
+            size: size.unwrap_or(0),
+            modified: None,
+            created: None,
+            state: EntryState::Active,
+            extents: Vec::new(),
+            location_uncertain: false,
+        }
+    }
+
+    fn names<'a>(tree: &Tree, entries: &'a [FsEntry], folder: Option<EntryId>) -> Vec<&'a str> {
+        let range = tree.folder(folder).map_or(0..0, |f| f.range.clone());
+        let listed = tree.listing[range].iter();
+        listed.map(|&i| entries[i].name.as_str()).collect()
+    }
+
+    #[test]
+    fn folders_are_listed_first_and_know_what_is_below_them() {
+        let entries = [
+            entry(9, None, "b.txt", Some(5)),
+            entry(4, Some(7), "inner", None),
+            entry(8, Some(4), "deep.jpg", Some(100)),
+            entry(7, None, "Zoo", None),
+            entry(1, None, "A.txt", Some(3)),
+            entry(2, Some(7), "a.jpg", Some(10)),
+            entry(3, Some(55), "lost parent", Some(1)),
+            entry(5, None, "empty", None),
+        ];
+        let tree = Tree::new(&entries);
+        assert_eq!(
+            names(&tree, &entries, None),
+            ["empty", "Zoo", "A.txt", "b.txt", "lost parent"]
+        );
+        assert_eq!(names(&tree, &entries, Some(7)), ["inner", "a.jpg"]);
+        let totals = |id| tree.folder(id).map(|f| (f.totals.files, f.totals.bytes));
+        assert_eq!(totals(None), Some((5, 119)));
+        assert_eq!(totals(Some(7)), Some((2, 110)));
+        assert_eq!(totals(Some(4)), Some((1, 100)));
+        assert_eq!(totals(Some(5)), None);
+        assert_eq!(tree.find(&entries, 8), Some(2));
+        assert_eq!(tree.find(&entries, 6), None);
+    }
+
+    #[test]
+    fn folders_that_contain_each_other_do_not_hang() {
+        let entries = [
+            entry(1, Some(2), "a", None),
+            entry(2, Some(1), "b", None),
+            entry(3, Some(2), "c.txt", Some(7)),
+            entry(4, None, "d.txt", Some(1)),
+        ];
+        let tree = Tree::new(&entries);
+        assert_eq!(tree.folder(None).map(|f| f.totals.bytes), Some(1));
+        assert_eq!(names(&tree, &entries, Some(2)), ["a", "c.txt"]);
     }
 }

@@ -84,7 +84,7 @@ impl FileSystemReader for ExFatReader {
     }
 
     fn entries(&self) -> &[FsEntry] {
-        &self.fs.list.entries
+        &self.fs.entries
     }
 
     fn notes(&self) -> &[String] {

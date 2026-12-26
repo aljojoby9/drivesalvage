@@ -15,7 +15,8 @@ pub use recover::{
     RecoveryReport, REPORT_JSON,
 };
 pub use session::{
-    FileRef, MountedVolume, ScanOptions, ScanPhase, ScanUpdate, Session, SourceInfo, TreeNode,
+    FileRef, MountedVolume, ScanOptions, ScanPhase, ScanUpdate, Session, SourceInfo, Totals,
+    TreeNode,
 };
 
 pub use salvage_device::map_path_for;

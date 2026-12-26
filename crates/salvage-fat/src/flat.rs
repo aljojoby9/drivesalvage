@@ -4,7 +4,7 @@ use crate::util::{read_zero_fill, STREAM_CHUNK};
 use salvage_io::{
     CancelToken, EntryId, Extent, FsEntry, FsKind, Result, SalvageError, SharedSource,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::Write;
 
 /// Collects entries during the walk, keeping ids unique.
@@ -17,10 +17,13 @@ pub(crate) struct EntryList {
 }
 
 impl EntryList {
-    pub fn push(&mut self, entry: FsEntry, read_limit: u64) -> bool {
+    pub fn push(&mut self, mut entry: FsEntry, read_limit: u64) -> bool {
         if !self.ids.insert(entry.id) {
             return false;
         }
+        // Volumes can hold millions of files, so spare room in each one adds up.
+        entry.name.shrink_to_fit();
+        entry.extents.shrink_to_fit();
         self.entries.push(entry);
         self.read_limits.push(read_limit);
         true
@@ -32,9 +35,11 @@ pub(crate) struct FlatFs {
     pub kind: FsKind,
     pub label: Option<String>,
     pub cluster_size: u32,
-    pub list: EntryList,
+    pub entries: Vec<FsEntry>,
     pub notes: Vec<String>,
-    index: HashMap<EntryId, usize>,
+    read_limits: Vec<u64>,
+    /// Indices into `entries`, sorted by entry id.
+    by_id: Vec<usize>,
 }
 
 impl FlatFs {
@@ -46,36 +51,42 @@ impl FlatFs {
         list: EntryList,
         notes: Vec<String>,
     ) -> Self {
-        let index = list
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(i, e)| (e.id, i))
-            .collect();
+        let EntryList {
+            mut entries,
+            mut read_limits,
+            ids,
+        } = list;
+        drop(ids);
+        entries.shrink_to_fit();
+        read_limits.shrink_to_fit();
+        let mut by_id: Vec<usize> = (0..entries.len()).collect();
+        by_id.sort_unstable_by_key(|&i| entries[i].id);
         Self {
             src,
             kind,
             label,
             cluster_size,
-            list,
+            entries,
             notes,
-            index,
+            read_limits,
+            by_id,
         }
     }
 
     pub fn read_file(&self, id: EntryId, out: &mut dyn Write, cancel: &CancelToken) -> Result<u64> {
-        let &i = self
-            .index
-            .get(&id)
-            .ok_or_else(|| SalvageError::Other(format!("no entry with id {id}")))?;
-        let entry = &self.list.entries[i];
+        let i = self
+            .by_id
+            .binary_search_by_key(&id, |&i| self.entries[i].id)
+            .map(|at| self.by_id[at])
+            .map_err(|_| SalvageError::Other(format!("no entry with id {id}")))?;
+        let entry = &self.entries[i];
         if entry.is_dir {
             return Ok(0);
         }
         stream(
             &*self.src,
             &entry.extents,
-            self.list.read_limits[i],
+            self.read_limits[i],
             entry.size,
             out,
             cancel,

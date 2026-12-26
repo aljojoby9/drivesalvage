@@ -175,7 +175,6 @@ impl State {
 
 fn compute_marks(session: &Session, selected: &HashSet<FileRef>, version: u64) -> Marks {
     let mut partial = HashSet::new();
-    let mut counted: HashSet<(usize, EntryId)> = HashSet::new();
     let (mut files, mut bytes) = (0u64, 0u64);
     for r in selected {
         match *r {
@@ -183,21 +182,22 @@ fn compute_marks(session: &Session, selected: &HashSet<FileRef>, version: u64) -
                 let Some(vol) = session.volumes().get(volume) else {
                     continue;
                 };
+                let mut covered = false;
                 for e in vol.ancestry(id).iter().rev().skip(1) {
                     partial.insert((volume, e.id));
+                    covered |= selected.contains(&FileRef::Entry { volume, id: e.id });
                 }
-                let mut stack = vec![id];
-                while let Some(cur) = stack.pop() {
-                    if !counted.insert((volume, cur)) {
-                        continue;
-                    }
-                    let Some(e) = vol.entry(cur) else { continue };
-                    if e.is_dir {
-                        stack.extend(vol.children(Some(cur)).iter().map(|&i| vol.entries()[i].id));
-                    } else {
-                        files += 1;
-                        bytes += e.size;
-                    }
+                // A ticked folder further up already counts everything in it.
+                let Some(e) = vol.entry(id).filter(|_| !covered) else {
+                    continue;
+                };
+                if e.is_dir {
+                    let below = vol.folder_totals(id);
+                    files += below.files;
+                    bytes += below.bytes;
+                } else {
+                    files += 1;
+                    bytes += e.size;
                 }
             }
             FileRef::Carved { index } => {
@@ -214,6 +214,17 @@ fn compute_marks(session: &Session, selected: &HashSet<FileRef>, version: u64) -
         files,
         bytes,
     }
+}
+
+/// Whether `name` contains `query`, which is already in lower case, ignoring case. Nearly all
+/// names are plain ASCII, and for those this creates no new string.
+fn name_matches(name: &str, query: &str) -> bool {
+    if !name.is_ascii() {
+        return name.to_lowercase().contains(query);
+    }
+    name.as_bytes()
+        .windows(query.len().max(1))
+        .any(|w| w.eq_ignore_ascii_case(query.as_bytes()))
 }
 
 fn build_rows(session: &Session, key: &RowsKey, expanded: &HashSet<(usize, EntryId)>) -> Vec<Row> {
@@ -245,9 +256,7 @@ fn build_rows(session: &Session, key: &RowsKey, expanded: &HashSet<(usize, Entry
             let query = key.search.trim().to_lowercase();
             if !query.is_empty() {
                 return (0..vol.entries().len())
-                    .filter(|&i| {
-                        visible(i) && vol.entries()[i].name.to_lowercase().contains(&query)
-                    })
+                    .filter(|&i| visible(i) && name_matches(&vol.entries()[i].name, &query))
                     .take(SEARCH_LIMIT)
                     .map(|index| Row::Entry { index, depth: 0 })
                     .collect();
@@ -443,10 +452,9 @@ fn sources_list(ui: &mut Ui, p: &Palette, st: &mut State, session: &Session) {
         .iter()
         .filter(|v| v.is_mounted())
         .map(|v| {
-            let files = v.entries().iter().filter(|e| !e.is_dir).count() as u64;
             (
                 View::Volume(v.index),
-                format!("{}\n{}", v.display_name(), files_word(files)),
+                format!("{}\n{}", v.display_name(), files_word(v.totals().files)),
             )
         })
         .collect();
