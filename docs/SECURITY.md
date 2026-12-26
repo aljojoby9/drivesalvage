@@ -30,7 +30,8 @@ itself, because the Windows app runs as administrator.
 ## Privacy
 
 No network access, accounts or telemetry. Logs stay on the computer and can contain drive
-names and file paths; the recovery report lists file names. Treat both as confidential.
+names and file paths, as does the report the command-line tool writes. Treat both as
+confidential.
 
 ## Reporting a problem
 

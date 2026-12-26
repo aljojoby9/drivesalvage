@@ -420,7 +420,11 @@ pub fn recover(args: &RecoverArgs, cancel: &CancelToken) -> Result<ExitCode> {
     let result = session.recover(
         &selection,
         &args.dest_dir,
-        &RecoverOptions::default(),
+        // `repair` accepts the report as proof that the files are safe.
+        &RecoverOptions {
+            write_report: true,
+            ..Default::default()
+        },
         &mut on_progress,
         cancel,
     );
@@ -446,8 +450,6 @@ pub fn recover(args: &RecoverArgs, cancel: &CancelToken) -> Result<ExitCode> {
         }
     }
     println!("Output:     {}", report.dest_dir.display());
-    println!("CSV report: {}", report.report_csv.display());
-    println!("HTML report: {}", report.report_html.display());
 
     if !report.completed {
         let reason = report.aborted_reason.as_deref().unwrap_or("stopped");

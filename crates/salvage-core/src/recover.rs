@@ -6,7 +6,7 @@ mod report;
 use crate::session::{FileRef, MountedVolume, Session};
 use crate::Result;
 use naming::{sanitize_component, utc_timestamp, UniquePaths};
-use salvage_io::model::{CarvedFile, DeviceInfo};
+use salvage_io::model::{CarvedFile, CarvedKind, DeviceInfo};
 use salvage_io::{BlockSource, CancelToken, EntryId, EntryState, SalvageError};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -18,19 +18,22 @@ use std::sync::mpsc::{channel, sync_channel};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Machine-readable report written into every recovery folder.
+/// Machine-readable report, written with the others when a report is asked for.
 pub const REPORT_JSON: &str = "DriveSalvage report.json";
 
 #[derive(Debug, Clone)]
 pub struct RecoverOptions {
     /// Recreate the original folder structure under the destination. Default true.
     pub preserve_structure: bool,
+    /// Also write a report next to the files. Default false.
+    pub write_report: bool,
 }
 
 impl Default for RecoverOptions {
     fn default() -> Self {
         Self {
             preserve_structure: true,
+            write_report: false,
         }
     }
 }
@@ -48,11 +51,19 @@ pub enum FileStatus {
         /// The filesystem lost track of where these were; filled with zeros.
         missing: u64,
     },
-    /// Every byte was read, but where the file lay or ended is partly a guess, so its content
-    /// has to be checked by opening it.
-    Unconfirmed,
+    /// Every byte was read, but something about the file is a guess, so its content has to be
+    /// checked by opening it.
+    Unconfirmed(Doubt),
     /// Could not be recovered.
     Failed { reason: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum Doubt {
+    /// The filesystem no longer says for certain where the file was.
+    Location,
+    /// Found by its content, which does not prove where the file ends.
+    Length,
 }
 
 impl FileStatus {
@@ -74,8 +85,11 @@ impl FileStatus {
             .map(|(n, what)| format!("{} {what}", size(*n)))
             .collect::<Vec<_>>()
             .join(", "),
-            FileStatus::Unconfirmed => {
-                "the drive no longer says exactly where it was stored; open it to check".into()
+            FileStatus::Unconfirmed(Doubt::Location) => {
+                "its location is partly a guess; open it to check".into()
+            }
+            FileStatus::Unconfirmed(Doubt::Length) => {
+                "part of it may be missing; open it to check".into()
             }
             FileStatus::Failed { reason } => reason.clone(),
         }
@@ -113,8 +127,6 @@ pub struct RecoveryReport {
     pub damaged: u64,
     pub failed: u64,
     pub bytes_written: u64,
-    pub report_csv: PathBuf,
-    pub report_html: PathBuf,
     /// False if cancelled or aborted part-way.
     pub completed: bool,
     /// Why the run stopped early, when `completed` is false.
@@ -266,9 +278,9 @@ pub(crate) fn run(
 
     let completed = aborted_reason.is_none();
     let count = |f: fn(&FileStatus) -> bool| files.iter().filter(|r| f(&r.status)).count() as u64;
-    let mut report = RecoveryReport {
+    let report = RecoveryReport {
         intact: count(|s| matches!(s, FileStatus::Intact)),
-        damaged: count(|s| matches!(s, FileStatus::Damaged { .. } | FileStatus::Unconfirmed)),
+        damaged: count(|s| matches!(s, FileStatus::Damaged { .. } | FileStatus::Unconfirmed(_))),
         failed: count(|s| matches!(s, FileStatus::Failed { .. })),
         bytes_written: files
             .iter()
@@ -276,14 +288,14 @@ pub(crate) fn run(
             .map(|f| f.size)
             .sum(),
         files,
-        report_csv: run_dir.join("DriveSalvage report.csv"),
-        report_html: run_dir.join("DriveSalvage report.html"),
         dest_dir: run_dir,
         completed,
         aborted_reason,
         source_device: session.info().device.clone(),
     };
-    report::write_all(&mut report, session)?;
+    if opts.write_report {
+        report::write_all(&report, session)?;
+    }
     Ok(report)
 }
 
@@ -413,14 +425,16 @@ fn write_file(
 }
 
 fn status_of(session: &Session, kind: &JobKind) -> FileStatus {
-    let (unreadable, overwritten, missing, uncertain) = match *kind {
+    let (unreadable, overwritten, missing, doubt) = match *kind {
         JobKind::File { volume, id } => {
             let v = &session.volumes[volume];
             (
                 v.damaged_bytes(id),
                 v.overwritten_bytes(id),
                 v.missing_bytes(id),
-                v.entry(id).is_some_and(|e| e.location_uncertain),
+                v.entry(id)
+                    .filter(|e| e.location_uncertain)
+                    .map(|_| Doubt::Location),
             )
         }
         JobKind::Carved { index } => {
@@ -429,10 +443,10 @@ fn status_of(session: &Session, kind: &JobKind) -> FileStatus {
                 session.bad_map().bad_bytes_in(c.offset, c.len),
                 0,
                 0,
-                !c.exact_length,
+                (!c.exact_length).then_some(Doubt::Length),
             )
         }
-        JobKind::Dir => (0, 0, 0, false),
+        JobKind::Dir => (0, 0, 0, None),
     };
     if unreadable + overwritten + missing > 0 {
         FileStatus::Damaged {
@@ -440,8 +454,8 @@ fn status_of(session: &Session, kind: &JobKind) -> FileStatus {
             overwritten,
             missing,
         }
-    } else if uncertain {
-        FileStatus::Unconfirmed
+    } else if let Some(doubt) = doubt {
+        FileStatus::Unconfirmed(doubt)
     } else {
         FileStatus::Intact
     }
@@ -672,13 +686,13 @@ fn plan(session: &Session, selection: &[FileRef], opts: &RecoverOptions) -> Resu
                 let c = session.carved().get(index).ok_or_else(|| {
                     SalvageError::Other(format!("deep-scan result {index} does not exist"))
                 })?;
-                let ext = sanitize_component(&c.extension);
+                let kind = sanitize_component(carved_label(c));
                 let rel = PathBuf::from(CARVED_DIR)
-                    .join(&ext)
+                    .join(&kind)
                     .join(sanitize_component(&carved_name(c)));
                 jobs.push(Job {
                     kind: JobKind::Carved { index },
-                    source: format!("Deep scan: {} at byte {}", c.extension, c.offset),
+                    source: format!("Deep scan: {}", carved_name(c)),
                     rel_path: paths.claim(rel),
                     size: c.len,
                     state: None,
@@ -690,18 +704,26 @@ fn plan(session: &Session, selection: &[FileRef], opts: &RecoverOptions) -> Resu
     Ok(jobs)
 }
 
+/// What a file found by content is, for people: its extension, unless that says too little.
+pub fn carved_label(c: &CarvedFile) -> &str {
+    match (c.kind, c.extension.as_str()) {
+        (CarvedKind::OleCompound, "db") => "Windows thumbnails",
+        (_, ext) => ext,
+    }
+}
+
 /// Name given to a file found by content: the date it was taken, when known, so photos sort
 /// into order, then its position on the drive, which is unique.
 pub fn carved_name(c: &CarvedFile) -> String {
-    let ext = &c.extension;
+    let (label, ext) = (carved_label(c), &c.extension);
     match c.taken {
         // Cameras record local time, so the "UTC" the timestamp ends in would mislead.
         Some(t) => format!(
-            "{} {ext}_{:012X}.{ext}",
+            "{} {label}_{:012X}.{ext}",
             utc_timestamp(t.max(0) as u64).trim_end_matches(" UTC"),
             c.offset
         ),
-        None => format!("{ext}_{:012X}.{ext}", c.offset),
+        None => format!("{label}_{:012X}.{ext}", c.offset),
     }
 }
 

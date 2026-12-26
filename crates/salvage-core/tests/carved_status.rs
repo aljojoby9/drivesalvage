@@ -1,6 +1,6 @@
 //! A file found by content is only "intact" when its length was proven.
 
-use salvage_core::{CancelToken, FileRef, FileStatus, ScanOptions, Session};
+use salvage_core::{CancelToken, Doubt, FileRef, FileStatus, ScanOptions, Session};
 
 fn photo(size: usize) -> Vec<u8> {
     let mut f = b"\xFF\xD8\xFF\xC0\0\x0B\x08\0\x10\0\x10\x01\x01\x11\0".to_vec();
@@ -33,5 +33,10 @@ fn video_overwritten_by_a_photo_is_not_called_intact() {
         .recover(&all, dest.path(), &Default::default(), &mut |_| {}, &cancel)
         .unwrap();
     let got: Vec<_> = report.files.iter().map(|f| &f.status).collect();
-    assert_eq!(got, [&FileStatus::Unconfirmed, &FileStatus::Intact]);
+    // Only the recovered files are written; the report stays in memory.
+    assert_eq!(std::fs::read_dir(&report.dest_dir).unwrap().count(), 1);
+    assert_eq!(
+        got,
+        [&FileStatus::Unconfirmed(Doubt::Length), &FileStatus::Intact]
+    );
 }

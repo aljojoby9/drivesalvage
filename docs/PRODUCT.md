@@ -22,7 +22,7 @@ the command line for the same work.
 
 Windows 10/11 and macOS 11+. FAT12/16/32, exFAT and NTFS, lost partitions, and recovery by
 file content for the formats listed in the [README](../README.md). Safety copies, recovery
-to another disk, reports, and an optional last step to repair or erase the drive.
+to another disk, and an optional last step to repair or erase the drive.
 
 ## Out of scope
 

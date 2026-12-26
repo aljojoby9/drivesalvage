@@ -170,7 +170,7 @@ fn check_image(image_path: &Path, m: &Manifest) -> Outcome {
         let ok = got.is_some_and(|(h, status)| {
             h == f.sha256
                 && (*status == FileStatus::Intact
-                    || (f.deleted && *status == FileStatus::Unconfirmed))
+                    || (f.deleted && matches!(status, FileStatus::Unconfirmed(_))))
         });
         match f.expect.as_str() {
             "exact" => {
@@ -213,7 +213,7 @@ fn check_image(image_path: &Path, m: &Manifest) -> Outcome {
         let hash = found.and_then(|i| {
             report.files.iter().find(|r| {
                 r.source
-                    .ends_with(&format!(" at byte {}", session.carved()[i].offset))
+                    .ends_with(&salvage_core::carved_name(&session.carved()[i]))
             })
         });
         match (found, hash) {

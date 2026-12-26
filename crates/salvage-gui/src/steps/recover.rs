@@ -12,8 +12,6 @@ use salvage_core::{FileStatus, RecoverOptions, RecoveryProgress, RecoveryReport,
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const PROBLEM_ROWS: usize = 500;
-
 #[derive(Default)]
 pub struct State {
     dest: Option<PathBuf>,
@@ -293,7 +291,7 @@ fn results(app: &mut App, ui: &mut Ui, p: &Palette, report: &RecoveryReport) {
             ui,
             callout::Kind::Error,
             Some("Recovery stopped early"),
-            &format!("{reason}. Files copied before this point are kept and listed in the report."),
+            &format!("{reason}. Files copied before this point are kept."),
             None,
         );
     } else if !report.completed {
@@ -320,8 +318,8 @@ fn results(app: &mut App, ui: &mut Ui, p: &Palette, report: &RecoveryReport) {
             ui,
             callout::Kind::Warning,
             Some("Recovery finished, some files need attention"),
-            "These files were copied, but part of each was unreadable or overwritten, or its \
-             location is uncertain. Open them before relying on them; the reasons are listed below.",
+            "The files listed below may be incomplete. Open them before relying on them; each one \
+             says why.",
             None,
         );
     }
@@ -358,10 +356,6 @@ fn results(app: &mut App, ui: &mut Ui, p: &Palette, report: &RecoveryReport) {
             if widgets::primary_button(ui, "Open folder").clicked() {
                 open = Some(report.dest_dir.clone());
             }
-            if report.report_html.exists() && widgets::secondary_button(ui, "Open report").clicked()
-            {
-                open = Some(report.report_html.clone());
-            }
         });
         if let Some(path) = open {
             if let Err(e) = platform::open_path(&path) {
@@ -386,14 +380,14 @@ fn results(app: &mut App, ui: &mut Ui, p: &Palette, report: &RecoveryReport) {
             egui::ScrollArea::vertical()
                 .max_height(260.0)
                 .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    for f in problems.iter().take(PROBLEM_ROWS) {
+                .show_rows(ui, 20.0, problems.len(), |ui, rows| {
+                    for f in &problems[rows] {
                         ui.horizontal(|ui| {
                             let (text, color) = match &f.status {
                                 FileStatus::Failed { reason } => {
                                     (format!("Not recovered: {reason}"), p.bad)
                                 }
-                                FileStatus::Unconfirmed => {
+                                FileStatus::Unconfirmed(_) => {
                                     (format!("Check: {}", f.status.problem(format::size)), p.warn)
                                 }
                                 status => {
@@ -401,20 +395,11 @@ fn results(app: &mut App, ui: &mut Ui, p: &Palette, report: &RecoveryReport) {
                                 }
                             };
                             ui.add_sized(
-                                [260.0, 20.0],
+                                [340.0, 20.0],
                                 Label::new(RichText::new(text).color(color)).truncate(),
                             );
                             ui.add(Label::new(&f.source).truncate());
                         });
-                    }
-                    if problems.len() > PROBLEM_ROWS {
-                        ui.label(theme::muted(
-                            format!(
-                                "...and {} more. See the report for the full list.",
-                                problems.len() - PROBLEM_ROWS
-                            ),
-                            p,
-                        ));
                     }
                 });
         });

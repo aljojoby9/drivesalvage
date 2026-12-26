@@ -16,7 +16,7 @@ your files are safe.
 | Partition table damaged or deleted (MBR, GPT) | Partitions are found again by scanning for filesystems |
 | Recently deleted files | Recovered when their space has not been reused (best effort; FAT loses the first letter of short names) |
 | Drive was quick-formatted | Deep scan finds photos, documents, archives, audio and video by their content (names and folders are lost) |
-| Bad sectors | Unreadable areas are skipped and retried; affected files are marked **Damaged** and the report lists exactly which |
+| Bad sectors | Unreadable areas are skipped and retried; affected files are marked **Damaged** and listed after recovery |
 | Drive unplugged or drops out part-way | The scan keeps what it found and a safety copy can be resumed; missing data is never counted as a bad sector |
 | Physically dead drive (not detected, clicking) | No software can help; a professional lab is needed |
 
@@ -33,8 +33,9 @@ with the matching extension:
 | Documents | PDF, DOCX, XLSX, PPTX, DOC, XLS, PPT, MSG, ODT, ODS, ODP, EPUB |
 | Archives and data | ZIP, 7z, RAR, JAR, APK, SQLite |
 
-Files whose length is stored inside them (most of the above) are recovered byte-exact;
-the file list marks the rest "Size estimated". Plain-text files carry no signature and can only
+The file list marks a file "Size estimated", and recovery reports it as **Check**, when its
+content does not prove where it ends. `Thumbs.db` picture caches are named
+"Windows thumbnails". Plain-text files carry no signature and can only
 be recovered through the filesystem.
 
 Deep scan reads the drive once, and leaves out files already listed with their real
@@ -61,8 +62,8 @@ it tells you exactly which files came back complete.
    can be paused and resumed. Everything after this works from the copy.
 4. **Scan.** A quick scan reads the folders. Use **Deep scan** for formatted drives or
    when nothing is found.
-5. **Select files** (click a picture's name to preview it) and **Recover** them to a folder on a different disk. A report
-   (`DriveSalvage report.html`, `.csv`, `.json`) is written next to the files.
+5. **Select files** (click a picture's name to preview it) and **Recover** them to a folder on a different disk.
+   Files that need a closer look are listed on screen.
 6. **Fix the drive (optional).** Run the system's disk check, or erase and reformat.
    This step is the only one that changes the drive.
 

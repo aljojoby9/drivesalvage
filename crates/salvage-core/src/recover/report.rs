@@ -9,14 +9,20 @@ use std::fmt::Write as _;
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub(super) fn write_all(report: &mut RecoveryReport, session: &Session) -> Result<()> {
+pub(super) fn write_all(report: &RecoveryReport, session: &Session) -> Result<()> {
     let write = |path: &std::path::Path, body: String| {
         fs::write(path, body).map_err(|e| {
             SalvageError::Other(format!("cannot write report {}: {e}", path.display()))
         })
     };
-    write(&report.report_csv, csv(report))?;
-    write(&report.report_html, html(report, session))?;
+    write(
+        &report.dest_dir.join("DriveSalvage report.csv"),
+        csv(report),
+    )?;
+    write(
+        &report.dest_dir.join("DriveSalvage report.html"),
+        html(report, session),
+    )?;
     let json = serde_json::to_string_pretty(report)
         .map_err(|e| SalvageError::Other(format!("cannot serialise report: {e}")))?;
     write(&report.dest_dir.join(super::REPORT_JSON), json)?;
@@ -27,7 +33,7 @@ fn condition(status: &FileStatus) -> &'static str {
     match status {
         FileStatus::Intact => "Intact",
         FileStatus::Damaged { .. } => "Damaged",
-        FileStatus::Unconfirmed => "Check",
+        FileStatus::Unconfirmed(_) => "Check",
         FileStatus::Failed { .. } => "Failed",
     }
 }
@@ -154,7 +160,7 @@ tr.damaged td:nth-child(4),tr.check td:nth-child(4){{color:#a35d00;font-weight:6
 <h1>DriveSalvage recovery report</h1>
 <div class="meta">Source: {source}<br>Created: {created} UTC<br>Status: {status}<br>The source drive was only read, never written.</div>
 <div class="cards"><div class="card ok"><b>{intact}</b>Intact</div><div class="card warn"><b>{damaged}</b>Damaged or to check</div><div class="card bad"><b>{failed}</b>Failed</div><div class="card"><b>{bytes}</b>Bytes recovered</div></div>
-<p><b>Intact</b>: every byte was read from healthy sectors and the copy was verified with SHA-256. <b>Damaged</b>: recovered, but part of it was unreadable or already overwritten; the notes say how much. <b>Check</b>: recovered, but open it to make sure it is the right file.</p>
+<p><b>Intact</b>: every byte was read from healthy sectors and the copy was verified with SHA-256. <b>Damaged</b>: recovered, but part of it was unreadable or already overwritten; the notes say how much. <b>Check</b>: recovered, but open it to make sure it is whole and the right file.</p>
 <table><thead><tr><th>Original location</th><th>Recovered to</th><th class="num">Size (bytes)</th><th>Condition</th><th>Notes</th><th>SHA-256</th></tr></thead>
 <tbody>
 {rows}</tbody></table></body></html>

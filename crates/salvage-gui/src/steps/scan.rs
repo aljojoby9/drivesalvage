@@ -275,9 +275,9 @@ fn results(app: &mut App, ui: &mut Ui, p: &Palette, session: &Session) -> bool {
 
     if !session.carved().is_empty() {
         any = true;
-        let mut by_ext: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+        let mut by_kind: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
         for c in session.carved() {
-            let e = by_ext.entry(c.extension.as_str()).or_default();
+            let e = by_kind.entry(salvage_core::carved_label(c)).or_default();
             e.0 += 1;
             e.1 += c.len;
         }
@@ -291,9 +291,9 @@ fn results(app: &mut App, ui: &mut Ui, p: &Palette, session: &Session) -> bool {
                 .color(p.muted),
             );
             ui.add_space(4.0);
-            let summary: Vec<String> = by_ext
+            let summary: Vec<String> = by_kind
                 .iter()
-                .map(|(ext, (n, _))| format!("{} {ext}", format::count(*n)))
+                .map(|(kind, (n, _))| format!("{} {kind}", format::count(*n)))
                 .collect();
             widgets::wrapped(ui, summary.join(", "));
             if session.duplicates_hidden() > 0 {

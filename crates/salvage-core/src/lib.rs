@@ -11,8 +11,8 @@ mod recover;
 mod session;
 
 pub use recover::{
-    carved_name, FileStatus, RecoverOptions, RecoveredFile, RecoveryProgress, RecoveryReport,
-    REPORT_JSON,
+    carved_label, carved_name, Doubt, FileStatus, RecoverOptions, RecoveredFile, RecoveryProgress,
+    RecoveryReport, REPORT_JSON,
 };
 pub use session::{
     FileRef, MountedVolume, ScanOptions, ScanPhase, ScanUpdate, Session, SourceInfo, TreeNode,
