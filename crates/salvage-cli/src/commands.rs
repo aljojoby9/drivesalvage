@@ -450,7 +450,8 @@ pub fn recover(args: &RecoverArgs, cancel: &CancelToken) -> Result<ExitCode> {
     println!("HTML report: {}", report.report_html.display());
 
     if !report.completed {
-        eprintln!("Recovery was cancelled before finishing.");
+        let reason = report.aborted_reason.as_deref().unwrap_or("stopped");
+        eprintln!("Recovery did not finish: {reason}.");
         return Ok(ExitCode::from(EXIT_CANCELLED));
     }
     Ok(if report.damaged + report.failed > 0 {
