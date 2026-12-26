@@ -72,6 +72,9 @@ pub struct ScanArgs {
     /// Also carve files by signature, for destroyed filesystems (slow)
     #[arg(long)]
     pub carve: bool,
+    /// With --carve: skip the space of files already listed on undamaged volumes (faster)
+    #[arg(long, requires = "carve")]
+    pub unlisted: bool,
     /// Machine-readable output
     #[arg(long)]
     pub json: bool,
@@ -113,6 +116,9 @@ pub struct RecoverArgs {
     /// Scan by file signature and recover carved files too
     #[arg(long)]
     pub carve: bool,
+    /// With --carve: skip the space of files already listed on undamaged volumes (faster)
+    #[arg(long, requires = "carve")]
+    pub unlisted: bool,
     /// Recover everything from every volume
     #[arg(long)]
     pub all: bool,

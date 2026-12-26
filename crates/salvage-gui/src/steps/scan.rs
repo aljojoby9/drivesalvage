@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub struct State {
     deep: bool,
+    only_unlisted: bool,
     /// The session moves into the worker while scanning and comes back with the result.
     task: Option<Task<ScanUpdate, (Session, Option<SalvageError>)>>,
     last: Option<ScanUpdate>,
@@ -125,6 +126,7 @@ fn start(app: &mut App) {
     };
     let opts = ScanOptions {
         carve: app.scan.deep,
+        carve_only_unlisted: app.scan.only_unlisted,
         detect: salvage_core::DetectOptions {
             deep: app.scan.deep,
             ..Default::default()
@@ -221,6 +223,22 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
                     )
                     .color(p.muted),
                 );
+                if app.scan.deep {
+                    ui.add_space(8.0);
+                    ui.checkbox(
+                        &mut app.scan.only_unlisted,
+                        "Faster: skip the space of files already found",
+                    );
+                    widgets::wrapped(
+                        ui,
+                        RichText::new(
+                            "Saves the most time on a nearly full drive. Good for files deleted by \
+                             mistake. Leave it off if the drive is damaged or was formatted, because \
+                             files could be missed.",
+                        )
+                        .color(p.muted),
+                    );
+                }
             });
         });
         ui.add_space(16.0);

@@ -42,6 +42,11 @@ Deep scan reads the drive once, and leaves out files already listed with their r
 names. Photos and videos that record when they were taken get that date in front of
 their name.
 
+It takes about as long as reading the whole drive. On a healthy drive that is nearly full,
+**Faster: skip the space of files already found** reads only the rest. Leave it off when the
+drive is damaged or was formatted: its file list can then be wrong, and files could be
+missed.
+
 Deleted files need more care, because their space may have been reused. The file list
 says so: **Overwritten** or **Partly overwritten** when other files now occupy the space,
 and **uncertain** when the drive no longer records where the file was. After recovery, an
@@ -78,9 +83,13 @@ Logs are in `%LOCALAPPDATA%\DriveSalvage\logs` (Windows) or
 drivesalvage-cli list
 drivesalvage-cli image 2 D:\rescue\stick.img
 drivesalvage-cli scan D:\rescue\stick.img --deep
+drivesalvage-cli scan D:\rescue\stick.img --deep --carve --unlisted
 drivesalvage-cli recover D:\rescue\stick.img E:\recovered --all
 drivesalvage-cli repair 2 --check --i-have-recovered-my-data "E:\recovered\DriveSalvage Recovery <date>"
 ```
+
+`--deep` looks for lost partitions, `--carve` finds files by their content, and
+`--unlisted` makes `--carve` skip the space of files already found.
 
 `repair` refuses to run unless it is given a complete image of that exact drive or a
 finished recovery folder made from it, and it asks you to type the drive's model name.

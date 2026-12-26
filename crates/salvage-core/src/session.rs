@@ -27,6 +27,9 @@ pub struct ScanOptions {
     /// Run signature-based file carving over the whole source (finds files when the
     /// filesystem is destroyed). Slow: reads every sector.
     pub carve: bool,
+    /// Leave out the space of files that are already listed with their names, on volumes
+    /// that show no damage. Much faster on a full drive.
+    pub carve_only_unlisted: bool,
     pub carve_options: CarveOptions,
 }
 
@@ -565,11 +568,19 @@ impl Session {
         self.mount_all(&detected, on_update, Some(cancel))?;
 
         if opts.carve {
-            const MESSAGE: &str = "Searching the whole drive for lost files and partitions";
+            let mut carve_options = opts.carve_options.clone();
+            if opts.carve_only_unlisted {
+                carve_options.skip = self.listed_space();
+            }
+            let message = if carve_options.skip.is_empty() {
+                "Searching the whole drive for lost files and partitions"
+            } else {
+                "Searching the space no listed file uses"
+            };
             on_update(&ScanUpdate {
                 phase: ScanPhase::DeepScan,
                 progress: None,
-                message: MESSAGE.into(),
+                message: message.into(),
             });
             let mut carved = Vec::new();
             let mut lost_volumes = Vec::new();
@@ -577,12 +588,12 @@ impl Session {
                 let (volumes, result) = salvage_scan::deep_scan(
                     source.as_ref(),
                     &detected,
-                    &opts.carve_options,
+                    &carve_options,
                     &mut |p| {
                         on_update(&ScanUpdate {
                             phase: ScanPhase::DeepScan,
                             progress: Some(*p),
-                            message: MESSAGE.into(),
+                            message: message.into(),
                         })
                     },
                     &mut carved,
@@ -600,6 +611,33 @@ impl Session {
             result?;
         }
         Ok(())
+    }
+
+    /// Space held by live files, from volumes that give no reason to doubt what they say.
+    fn listed_space(&self) -> Vec<ByteRange> {
+        let certain = self.volumes.iter().filter_map(|v| {
+            if !v.is_mounted() || !v.notes.is_empty() {
+                return None;
+            }
+            let mut held: Vec<ByteRange> = v
+                .entries()
+                .iter()
+                .filter(|e| e.state == EntryState::Active && !e.is_dir)
+                .filter(|e| !e.location_uncertain && v.missing_in(e) == 0)
+                .flat_map(|e| &e.extents)
+                .map(|x| ByteRange {
+                    start: v.detected.offset + x.offset,
+                    len: x.len,
+                })
+                .collect();
+            held.sort_unstable_by_key(|r| (r.start, r.len));
+            // Hard links are several names for the same data.
+            held.dedup();
+            let contradiction = held.windows(2).any(|w| w[0].end() > w[1].start);
+            (!contradiction).then_some(held)
+        });
+        // Merges files that lie next to each other.
+        BadSectorMap::from_ranges(certain.flatten()).ranges()
     }
 
     fn mount_all(

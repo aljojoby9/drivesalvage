@@ -17,6 +17,8 @@ the command line for the same work.
    attention, or not recovered. No file is called complete on a guess.
 3. The next step is always one obvious button. Nobody needs to know what a partition is.
 4. It works offline, and nothing leaves the computer.
+5. Speed never costs a file or a check. Anything faster that could miss files is off by
+   default and says so. A drive is asked for one thing at a time, so it is never stressed.
 
 ## In scope
 

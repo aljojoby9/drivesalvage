@@ -140,7 +140,13 @@ fn phase_name(phase: ImagingPhase) -> &'static str {
 }
 
 /// Opens the source and runs the scan with a live status line.
-fn scan_session(source: &str, deep: bool, carve: bool, cancel: &CancelToken) -> Result<Session> {
+fn scan_session(
+    source: &str,
+    deep: bool,
+    carve: bool,
+    unlisted: bool,
+    cancel: &CancelToken,
+) -> Result<Session> {
     let mut session = open_source(source)?;
     let opts = ScanOptions {
         detect: salvage_core::DetectOptions {
@@ -148,6 +154,7 @@ fn scan_session(source: &str, deep: bool, carve: bool, cancel: &CancelToken) -> 
             ..Default::default()
         },
         carve,
+        carve_only_unlisted: unlisted,
         ..ScanOptions::default()
     };
     let mut status = StatusLine::new();
@@ -193,7 +200,7 @@ fn count_volume(vol: &MountedVolume) -> Counts {
 }
 
 pub fn scan(args: &ScanArgs, cancel: &CancelToken) -> Result<ExitCode> {
-    let session = scan_session(&args.source, args.deep, args.carve, cancel)?;
+    let session = scan_session(&args.source, args.deep, args.carve, args.unlisted, cancel)?;
     let info = session.info();
 
     if args.json {
@@ -309,7 +316,7 @@ fn entries_under<'a>(
 }
 
 pub fn ls(args: &LsArgs, cancel: &CancelToken) -> Result<ExitCode> {
-    let session = scan_session(&args.source, args.deep, false, cancel)?;
+    let session = scan_session(&args.source, args.deep, false, false, cancel)?;
     let prefixes = [args
         .path
         .as_deref()
@@ -392,7 +399,7 @@ fn build_selection(session: &Session, args: &RecoverArgs) -> Result<Vec<FileRef>
 }
 
 pub fn recover(args: &RecoverArgs, cancel: &CancelToken) -> Result<ExitCode> {
-    let session = scan_session(&args.source, args.deep, args.carve, cancel)?;
+    let session = scan_session(&args.source, args.deep, args.carve, args.unlisted, cancel)?;
     let selection = build_selection(&session, args)?;
 
     if let Some(device) = &session.info().device {
