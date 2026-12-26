@@ -31,5 +31,5 @@ APFS and HFS+ folders, phones without a drive letter, accounts, telemetry, auto-
 
 ## Good enough to release
 
-The checks in `.claude/skills/verify/SKILL.md` pass, and the installed app recovers files
+CI and Package are green, and the installed app recovers files
 from a test disk on both systems.
