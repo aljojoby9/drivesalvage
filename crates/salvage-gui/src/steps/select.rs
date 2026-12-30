@@ -87,6 +87,12 @@ const COL_DATE: f32 = 136.0;
 const COL_COND: f32 = 128.0;
 const INDENT: f32 = 18.0;
 const CELL_GAP: f32 = 12.0;
+/// Below this name width the date column gives up its space: a file is chosen by its name.
+const MIN_NAME: f32 = 160.0;
+/// Kept free for the name itself however deep a folder is nested.
+const MIN_NAME_TEXT: f32 = 90.0;
+/// The folder triangle and the gap after it.
+const ARROW_W: f32 = 22.0;
 
 impl State {
     /// What to hand to `Session::recover`. Sorted so runs are reproducible.
@@ -537,22 +543,32 @@ struct Columns {
     check: Rect,
     name: Rect,
     size: Rect,
-    date: Rect,
+    /// `None` when the window is too narrow to show it beside a readable name.
+    date: Option<Rect>,
     cond: Rect,
 }
 
-fn columns(row: Rect) -> Columns {
+fn date_fits(row_width: f32) -> bool {
+    row_width - COL_CHECK - COL_SIZE - COL_DATE - COL_COND - CELL_GAP >= MIN_NAME
+}
+
+fn indent(depth: u16, name_width: f32) -> f32 {
+    let most = (name_width - ARROW_W - MIN_NAME_TEXT).max(0.0);
+    (f32::from(depth) * INDENT).min(most)
+}
+
+fn columns(row: Rect, show_date: bool) -> Columns {
     let (top, bottom) = (row.top(), row.bottom());
     let span =
         |left: f32, right: f32| Rect::from_min_max(pos2(left, top), pos2(right.max(left), bottom));
     let cond_left = row.right() - COL_COND;
-    let date_left = cond_left - COL_DATE;
+    let date_left = cond_left - if show_date { COL_DATE } else { 0.0 };
     let size_left = date_left - COL_SIZE;
     Columns {
         check: span(row.left(), row.left() + COL_CHECK),
         name: span(row.left() + COL_CHECK, size_left - CELL_GAP),
         size: span(size_left, date_left - CELL_GAP * 2.0),
-        date: span(date_left, cond_left - CELL_GAP),
+        date: show_date.then(|| span(date_left, cond_left - CELL_GAP)),
         cond: span(cond_left, row.right()),
     }
 }
@@ -568,16 +584,18 @@ fn text_at(ui: &Ui, rect: Rect, text: &str, color: Color32, align: Align2) {
     );
 }
 
-fn header(ui: &mut Ui, p: &Palette, name: &str) {
+fn header(ui: &mut Ui, p: &Palette, name: &str, show_date: bool) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-    let cols = columns(rect);
+    let cols = columns(rect, show_date);
     let font = FontId::proportional(13.0);
-    for (r, text, align) in [
-        (cols.name, name, Align2::LEFT_CENTER),
-        (cols.size, "Size", Align2::RIGHT_CENTER),
+    let titles = [
+        (Some(cols.name), name, Align2::LEFT_CENTER),
+        (Some(cols.size), "Size", Align2::RIGHT_CENTER),
         (cols.date, "Modified", Align2::LEFT_CENTER),
-        (cols.cond, "Condition", Align2::LEFT_CENTER),
-    ] {
+        (Some(cols.cond), "Condition", Align2::LEFT_CENTER),
+    ];
+    for (r, text, align) in titles {
+        let Some(r) = r else { continue };
         widgets::paint_clipped(ui.painter(), r, text, font.clone(), p.muted, align);
     }
     ui.painter().line_segment(
@@ -615,7 +633,14 @@ fn condition(p: &Palette, vol: &MountedVolume, e: &FsEntry) -> (&'static str, Co
 }
 
 /// The clickable area behind a file name, which opens the preview.
-fn name_clicked(ui: &Ui, p: &Palette, rect: Rect, id: egui::Id, active: bool, name: &str) -> bool {
+fn name_button(
+    ui: &Ui,
+    p: &Palette,
+    rect: Rect,
+    id: egui::Id,
+    active: bool,
+    name: &str,
+) -> egui::Response {
     let response = ui.interact(rect, id, Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Preview {name}"))
@@ -627,11 +652,13 @@ fn name_clicked(ui: &Ui, p: &Palette, rect: Rect, id: egui::Id, active: bool, na
             p.accent_soft,
         );
     }
-    response.clicked()
+    response
 }
 
 fn table(ui: &mut Ui, p: &Palette, st: &mut State, session: &Arc<Session>, height: f32) {
     let searching = !st.search.trim().is_empty();
+    // Decided once, so the header and every row agree.
+    let show_date = date_fits(ui.available_width());
     header(
         ui,
         p,
@@ -640,6 +667,7 @@ fn table(ui: &mut Ui, p: &Palette, st: &mut State, session: &Arc<Session>, heigh
         } else {
             "Name"
         },
+        show_date,
     );
     if st.rows.is_empty() {
         ui.add_space(20.0);
@@ -677,13 +705,13 @@ fn table(ui: &mut Ui, p: &Palette, st: &mut State, session: &Arc<Session>, heigh
         .show_rows(ui, ROW_H, rows.len(), |ui, range| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for row in &rows[range] {
-                let (rect, response) =
+                let (rect, mut response) =
                     ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
                 if response.hovered() {
                     ui.painter()
                         .rect_filled(rect, CornerRadius::same(4), p.surface_alt);
                 }
-                let cols = columns(rect);
+                let cols = columns(rect, show_date);
                 let previewed = st.preview.as_ref().map(|v| v.file);
                 match *row {
                     Row::Entry { index, depth } => {
@@ -702,7 +730,7 @@ fn table(ui: &mut Ui, p: &Palette, st: &mut State, session: &Arc<Session>, heigh
                         let indent = if searching {
                             0.0
                         } else {
-                            f32::from(depth) * INDENT
+                            indent(depth, cols.name.width())
                         };
                         let arrow = Rect::from_min_size(
                             cols.name.left_top() + vec2(indent, 0.0),
@@ -710,7 +738,7 @@ fn table(ui: &mut Ui, p: &Palette, st: &mut State, session: &Arc<Session>, heigh
                         );
                         let label_rect = Rect::from_min_max(
                             pos2(
-                                (arrow.right() + 4.0).min(cols.name.right()),
+                                (arrow.left() + ARROW_W).min(cols.name.right()),
                                 cols.name.top(),
                             ),
                             cols.name.right_bottom(),
@@ -718,13 +746,12 @@ fn table(ui: &mut Ui, p: &Palette, st: &mut State, session: &Arc<Session>, heigh
                         if e.is_dir && !searching {
                             let id = ui.scope_id().with(("row", v, index));
                             let open = st.expanded.contains(&(v, e.id));
-                            let clicked = ui
-                                .interact(arrow.union(label_rect), id, Sense::click())
-                                .clicked();
+                            let name = ui.interact(arrow.union(label_rect), id, Sense::click());
                             disclosure(ui, p, arrow, open);
-                            if clicked {
+                            if name.clicked() {
                                 expand = Some((v, e.id));
                             }
+                            response |= name;
                         }
                         if !e.is_dir {
                             let file = FileRef::Entry {
@@ -732,10 +759,12 @@ fn table(ui: &mut Ui, p: &Palette, st: &mut State, session: &Arc<Session>, heigh
                                 id: e.id,
                             };
                             let id = ui.scope_id().with(("open", v, index));
-                            if name_clicked(ui, p, label_rect, id, previewed == Some(file), &e.name)
-                            {
+                            let active = previewed == Some(file);
+                            let name = name_button(ui, p, label_rect, id, active, &e.name);
+                            if name.clicked() {
                                 open = Some((file, e.name.clone()));
                             }
+                            response |= name;
                         }
                         let shown = if searching {
                             vol.path_of(e.id)
@@ -744,7 +773,7 @@ fn table(ui: &mut Ui, p: &Palette, st: &mut State, session: &Arc<Session>, heigh
                         };
                         let shown = if e.is_dir { format!("{shown}/") } else { shown };
                         let deleted = e.state == EntryState::Deleted;
-                        name_text(
+                        let cut = name_text(
                             ui,
                             label_rect,
                             &shown,
@@ -761,15 +790,8 @@ fn table(ui: &mut Ui, p: &Palette, st: &mut State, session: &Arc<Session>, heigh
                                 Align2::RIGHT_CENTER,
                             );
                         }
-                        if let Some(m) = e.modified {
-                            text_at(
-                                ui,
-                                cols.date,
-                                &format::date_time(m),
-                                p.muted,
-                                Align2::LEFT_CENTER,
-                            );
-                        }
+                        date_cell(ui, p, cols.date, e.modified);
+                        hover_details(response, &shown, cut, e.modified.filter(|_| !show_date));
                         let (cond, color) = condition(p, vol, e);
                         text_at(ui, cols.cond, cond, color, Align2::LEFT_CENTER);
                     }
@@ -785,19 +807,15 @@ fn table(ui: &mut Ui, p: &Palette, st: &mut State, session: &Arc<Session>, heigh
                         }
                         let file = FileRef::Carved { index: i };
                         let id = ui.scope_id().with(("open-carved", i));
-                        if name_clicked(ui, p, cols.name, id, previewed == Some(file), &name) {
+                        let active = previewed == Some(file);
+                        let button = name_button(ui, p, cols.name, id, active, &name);
+                        if button.clicked() {
                             open = Some((file, name.clone()));
                         }
-                        text_at(ui, cols.name, &name, p.text, Align2::LEFT_CENTER);
-                        if let Some(t) = c.taken {
-                            text_at(
-                                ui,
-                                cols.date,
-                                &format::date_time(t),
-                                p.muted,
-                                Align2::LEFT_CENTER,
-                            );
-                        }
+                        response |= button;
+                        let cut = name_text(ui, cols.name, &name, p.text, false);
+                        date_cell(ui, p, cols.date, c.taken);
+                        hover_details(response, &name, cut, c.taken.filter(|_| !show_date));
                         text_at(
                             ui,
                             cols.size,
@@ -851,8 +869,30 @@ fn table(ui: &mut Ui, p: &Palette, st: &mut State, session: &Arc<Session>, heigh
     }
 }
 
+fn date_cell(ui: &Ui, p: &Palette, cell: Option<Rect>, date: Option<i64>) {
+    if let (Some(cell), Some(date)) = (cell, date) {
+        let text = format::date_time(date);
+        text_at(ui, cell, &text, p.muted, Align2::LEFT_CENTER);
+    }
+}
+
+/// Offers what the row had no room for: the rest of the name, and the date. The name lies on
+/// top of the row and takes the pointer, so `row` must include the name's own response.
+fn hover_details(row: egui::Response, name: &str, cut: bool, hidden_date: Option<i64>) {
+    if !cut && hidden_date.is_none() {
+        return;
+    }
+    row.on_hover_ui(|ui| {
+        ui.label(name);
+        if let Some(date) = hidden_date {
+            ui.label(format!("Modified {}", format::date_time(date)));
+        }
+    });
+}
+
 /// Like [`widgets::paint_clipped`] but can render italics, which marks deleted entries.
-fn name_text(ui: &Ui, rect: Rect, text: &str, color: Color32, italics: bool) {
+/// Returns whether the name had to be cut short.
+fn name_text(ui: &Ui, rect: Rect, text: &str, color: Color32, italics: bool) -> bool {
     let format = TextFormat {
         font_id: FontId::proportional(14.5),
         color,
@@ -865,8 +905,10 @@ fn name_text(ui: &Ui, rect: Rect, text: &str, color: Color32, italics: bool) {
     job.wrap.break_anywhere = true;
     job.wrap.overflow_character = Some('…');
     let galley = ui.painter().layout_job(job);
+    let cut = galley.elided;
     let pos = pos2(rect.left(), rect.center().y - galley.size().y / 2.0);
     ui.painter().with_clip_rect(rect).galley(pos, galley, color);
+    cut
 }
 
 /// A small painted triangle: egui's default fonts lack reliable arrow glyphs.
@@ -887,4 +929,50 @@ fn disclosure(ui: &Ui, p: &Palette, rect: Rect, open: bool) {
     };
     ui.painter()
         .add(egui::Shape::convex_polygon(pts, p.muted, Stroke::NONE));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Row widths measured in the smallest window the app allows and in the size it opens at.
+    const SMALLEST: f32 = 420.0;
+    const NORMAL: f32 = 600.0;
+
+    fn row(width: f32) -> Rect {
+        Rect::from_min_size(pos2(500.0, 100.0), vec2(width, ROW_H))
+    }
+
+    #[test]
+    fn names_stay_readable_at_every_window_width() {
+        for width in SMALLEST as u32..=2000 {
+            let width = width as f32;
+            let cols = columns(row(width), date_fits(width));
+            assert!(cols.name.width() >= MIN_NAME, "row {width}");
+            for depth in [0, 1, 5, 40, u16::MAX] {
+                let text = cols.name.width() - indent(depth, cols.name.width()) - ARROW_W;
+                assert!(text >= MIN_NAME_TEXT, "row {width}, depth {depth}");
+            }
+        }
+    }
+
+    #[test]
+    fn date_shows_at_the_normal_size_and_columns_never_overlap() {
+        assert!(date_fits(NORMAL));
+        assert!(!date_fits(SMALLEST));
+        for width in [SMALLEST, NORMAL, 1400.0] {
+            let row = row(width);
+            let cols = columns(row, date_fits(width));
+            let cells = [
+                Some(cols.check),
+                Some(cols.name),
+                Some(cols.size),
+                cols.date,
+                Some(cols.cond),
+            ];
+            let cells: Vec<Rect> = cells.into_iter().flatten().collect();
+            assert!(cells.windows(2).all(|c| c[0].right() <= c[1].left()));
+            assert_eq!(cols.cond.right(), row.right());
+        }
+    }
 }
